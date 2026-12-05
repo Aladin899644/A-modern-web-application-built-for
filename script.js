@@ -1,19 +1,126 @@
-import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
-import { getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect, getRedirectResult, setPersistence, browserLocalPersistence, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js";
-import { getFirestore, collection as fbCollection, addDoc as fbAddDoc, doc as fbDoc, deleteDoc as fbDeleteDoc, updateDoc as fbUpdateDoc, onSnapshot as fbOnSnapshot, query as fbQuery, where as fbWhere, getDocs as fbGetDocs, writeBatch as fbWriteBatch } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
-import { getStorage, ref, uploadBytesResumable, getDownloadURL, deleteObject } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-storage.js";
+const FIREBASE_SDK_BASE = "https://www.gstatic.com/firebasejs/10.8.0";
+const OperationType = {
+  CREATE: "create",
+  UPDATE: "update",
+  DELETE: "delete",
+  LIST: "list",
+  GET: "get",
+  WRITE: "write"
+};
 
-const firebaseConfig = await fetch("/api/firebase-config").then(r => (r.ok ? r.json() : {})).catch(() => ({}));
-
+let firebaseConfig = {};
 let app = null, auth = null, db = null, storage = null, provider = null;
-if (firebaseConfig.apiKey) {
-  app = initializeApp(firebaseConfig);
-  auth = getAuth(app);
-  db = getFirestore(app);
-  storage = getStorage(app);
-  provider = new GoogleAuthProvider();
-  provider.setCustomParameters({ prompt: "select_account" });
-  setPersistence(auth, browserLocalPersistence).catch(() => {});
+let fbCollection = null, fbAddDoc = null, fbDoc = null, fbDeleteDoc = null, fbUpdateDoc = null, fbOnSnapshot = null, fbQuery = null, fbWhere = null, fbGetDocs = null, fbWriteBatch = null, fbGetDocFromServer = null;
+let signInWithPopup = null, signInWithRedirect = null, getRedirectResult = null, signOut = null;
+let ref = null, uploadBytesResumable = null, getDownloadURL = null, deleteObject = null;
+
+function handleFirestoreError(error, operationType, path) {
+  const errInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    operationType,
+    path,
+    authInfo: {
+      userId: auth?.currentUser?.uid,
+      email: auth?.currentUser?.email,
+      emailVerified: auth?.currentUser?.emailVerified
+    }
+  };
+  console.error("Firestore Error:", JSON.stringify(errInfo));
+  return error;
+}
+
+async function testConnection() {
+  if (!db || !fbGetDocFromServer || !fbDoc) return;
+  try {
+    await fbGetDocFromServer(fbDoc(db, "test", "connection"));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes("the client is offline")) {
+      console.error("Please check your Firebase configuration.");
+    }
+  }
+}
+
+let resolveFirebaseInit = null;
+const firebaseInitPromise = new Promise(resolve => { resolveFirebaseInit = resolve; });
+
+async function initFirebaseSdk() {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    firebaseConfig = await fetch("/api/firebase-config", { signal: controller.signal })
+      .then(r => (r.ok ? r.json() : {}))
+      .catch(() => ({}))
+      .finally(() => clearTimeout(timer));
+
+    if (firebaseConfig.apiKey) {
+      const sdkTimeout = new Promise((_, reject) => setTimeout(() => reject(new Error("Firebase SDK load timeout")), 10000));
+      const [appMod, authMod, fsMod, stMod] = await Promise.race([
+        Promise.all([
+          import(`${FIREBASE_SDK_BASE}/firebase-app.js`),
+          import(`${FIREBASE_SDK_BASE}/firebase-auth.js`),
+          import(`${FIREBASE_SDK_BASE}/firebase-firestore.js`),
+          import(`${FIREBASE_SDK_BASE}/firebase-storage.js`)
+        ]),
+        sdkTimeout
+      ]);
+
+      signInWithPopup = authMod.signInWithPopup;
+      signInWithRedirect = authMod.signInWithRedirect;
+      getRedirectResult = authMod.getRedirectResult;
+      signOut = authMod.signOut;
+
+      fbCollection = fsMod.collection;
+      fbAddDoc = fsMod.addDoc;
+      fbDoc = fsMod.doc;
+      fbDeleteDoc = fsMod.deleteDoc;
+      fbUpdateDoc = fsMod.updateDoc;
+      fbOnSnapshot = fsMod.onSnapshot;
+      fbQuery = fsMod.query;
+      fbWhere = fsMod.where;
+      fbGetDocs = fsMod.getDocs;
+      fbWriteBatch = fsMod.writeBatch;
+      fbGetDocFromServer = fsMod.getDocFromServer;
+
+      ref = stMod.ref;
+      uploadBytesResumable = stMod.uploadBytesResumable;
+      getDownloadURL = stMod.getDownloadURL;
+      deleteObject = stMod.deleteObject;
+
+      app = appMod.initializeApp(firebaseConfig);
+      auth = authMod.getAuth(app);
+      db = firebaseConfig.firestoreDatabaseId
+        ? fsMod.getFirestore(app, firebaseConfig.firestoreDatabaseId)
+        : fsMod.getFirestore(app);
+      storage = stMod.getStorage(app);
+      provider = new authMod.GoogleAuthProvider();
+      provider.setCustomParameters({ prompt: "select_account" });
+      authMod.setPersistence(auth, authMod.browserLocalPersistence).catch(() => {});
+
+      testConnection();
+
+      getRedirectResult(auth).catch(e => {
+        const info = describeAuthError(e);
+        setInlineAuthError(info.summary, true);
+        openAuthHelpModal(e);
+      });
+      authMod.onAuthStateChanged(auth, async fbUser => {
+        if (fbUser) {
+          workspaceUser = null;
+          workspaceSessionToken = "";
+          handleAuthState(fbUser);
+          return;
+        }
+        if (!currentUser || !currentUser.workspaceAuth) {
+          const restored = await restoreWorkspaceSession();
+          if (!restored) handleAuthState(null);
+        }
+      });
+    }
+  } catch (err) {
+    console.warn("Firebase SDK initialization deferred/skipped:", err?.message || err);
+  } finally {
+    resolveFirebaseInit?.();
+  }
 }
 let authMode="none",workspaceSessionToken="",workspaceUser=null;
 const wsSnapshotSubs=new Map();
@@ -26,6 +133,7 @@ function isWorkspaceMode(){return authMode==="workspace"||(workspaceUser&&!curre
 async function fetchWorkspaceDocs(coll,params=""){
  const res=await fetch(`/api/workspace/docs/${encodeURIComponent(coll)}${params}`,{headers:workspaceHeaders()});
  const data=await res.json().catch(()=>({}));
+ if(res.status===402&&data.subscriptionRequired&&data.subscription){applySubscriptionState(data.subscription,true)}
  if(!res.ok)throw new Error(data.error||"Workspace request failed");
  return Array.isArray(data.docs)?data.docs:[];
 }
@@ -75,6 +183,7 @@ async function addDoc(target,data){
   method:"POST",headers:workspaceHeaders({"content-type":"application/json"}),body:JSON.stringify(data)
  });
  const out=await res.json().catch(()=>({}));
+ if(res.status===402&&out.subscriptionRequired&&out.subscription){applySubscriptionState(out.subscription,true)}
  if(!res.ok)throw new Error(out.error||"Save failed");
  await notifyWsCollection(coll);
  return{id:out.id,ref:{__wsRef:true,coll,id:out.id}};
@@ -85,6 +194,7 @@ async function updateDoc(docRef,data){
   method:"PATCH",headers:workspaceHeaders({"content-type":"application/json"}),body:JSON.stringify(data)
  });
  const out=await res.json().catch(()=>({}));
+ if(res.status===402&&out.subscriptionRequired&&out.subscription){applySubscriptionState(out.subscription,true)}
  if(!res.ok)throw new Error(out.error||"Update failed");
  await notifyWsCollection(docRef.coll);
  return out;
@@ -95,12 +205,17 @@ async function deleteDoc(docRef){
   method:"DELETE",headers:workspaceHeaders()
  });
  const out=await res.json().catch(()=>({}));
+ if(res.status===402&&out.subscriptionRequired&&out.subscription){applySubscriptionState(out.subscription,true)}
  if(!res.ok)throw new Error(out.error||"Delete failed");
  await notifyWsCollection(docRef.coll);
  return out;
 }
 function onSnapshot(target,onNext,onError){
- if(!isWorkspaceMode()&&!target?.__wsColl&&!target?.__wsQuery)return fbOnSnapshot(target,onNext,onError);
+ const errHandler=err=>{
+  if(typeof onError==="function")onError(err);
+  else handleFirestoreError(err,OperationType.LIST,target?.coll||target?.name||"unknown");
+ };
+ if(!isWorkspaceMode()&&!target?.__wsColl&&!target?.__wsQuery&&fbOnSnapshot)return fbOnSnapshot(target,onNext,errHandler);
  const coll=target.coll||target.name;
  if(!wsSnapshotSubs.has(coll))wsSnapshotSubs.set(coll,new Set());
  const subs=wsSnapshotSubs.get(coll);
@@ -123,6 +238,7 @@ function writeBatch(targetDb){
     method:"POST",headers:workspaceHeaders({"content-type":"application/json"}),body:JSON.stringify({ops})
    });
    const out=await res.json().catch(()=>({}));
+   if(res.status===402&&out.subscriptionRequired&&out.subscription){applySubscriptionState(out.subscription,true)}
    if(!res.ok)throw new Error(out.error||"Batch failed");
    for(const coll of out.collections||[])await notifyWsCollection(coll);
   }
@@ -133,11 +249,17 @@ let settingsStatusKey="settingsSavedForUser", deleteAllStatusKey="";
 let onlineEnabled=false,onlineDistrict="",onlineSettingsReady=Promise.resolve();
 let onlineCatalogRequest=0;
 let cloudParentId="",cloudTrail=[],cloudCache={files:[],folders:[]},cloudPreviewObjectUrl=null;
-let jarvisHistory=[],jarvisVoiceEnabled=false,jarvisRecognition=null,jarvisInitialized=false,jarvisSending=false;
-let reyaHistory=[],reyaMemory=[],reyaAttachment=null,reyaSearchEnabled=true,reyaVoiceEnabled=false,reyaRecognition=null,reyaInitialized=false,reyaSending=false;
+let jarvisHistory=[],jarvisMemory=[],jarvisAttachment=null,jarvisSearchEnabled=true,jarvisVoiceEnabled=false,jarvisRecognition=null,jarvisInitialized=false,jarvisSending=false;
 let shopPaymentSettings={bkash:"",bkashType:"Personal",nagad:"",nagadType:"Personal"},activeSellProduct=null,selectedSellMethod="cash";
 let walletAccountingSettings={bkashOpening:0,bkashCommRate:4.1,nagadOpening:0,nagadCommRate:4.1};
 let adminSessionToken="",adminPanelStatus={authenticated:false,needsSetup:false,envPasscodeConfigured:false,firebaseConfigured:false,configuredAdminEmail:""},adminOverviewCache=null,siteConfigState={noticeEnabled:false,noticeText:"",noticeTone:"info",maintenanceEnabled:false,maintenanceMessage:"",enableCloudUploads:true,enableAiAgents:true,enableOnlineCatalog:true,supportPhone:"",supportEmail:""};
+let subscriptionState={
+ state:"guest",active:true,locked:false,isAdmin:false,daysLeft:7,hoursLeft:168,
+ trialEndsAt:0,paidUntil:0,activeUntil:0,
+ plan:{enabled:true,trialDays:7,weeklyPrice:200,bkashNumber:"",bkashType:"Personal",nagadNumber:"",nagadType:"Personal"},
+ payments:[]
+};
+let selectedSubMethod="bkash";
 const $=id=>document.getElementById(id);
 const translations={
  bn:{
@@ -330,81 +452,59 @@ Object.assign(translations.en,{
 });
 Object.assign(translations.bn,{
  aiAgentMenu:"AI Agent (Jarvis)",jarvisTitle:"AI Agent — Jarvis",
- jarvisSubtitle:"AI, Security, Data ও Personal Management — সব সহায়তা একসাথে।",
+ jarvisSubtitle:"Google AI Studio (Gemini)-এর মাধ্যমে ব্যবসার সব কাজ এক জায়গায় পরিচালনা করুন।",
+ jarvisSearchOn:"ওয়েব সার্চ চালু",jarvisSearchOff:"ওয়েব সার্চ বন্ধ",jarvisMemoryBtn:"মেমোরি",
+ jarvisMemoryTitle:"Jarvis দীর্ঘমেয়াদী মেমোরি",
+ jarvisMemoryHint:"আপনার গুরুত্বপূর্ণ ব্যবসার নিয়ম, পছন্দ বা রিমাইন্ডার এখানে সেভ করলে Jarvis সবসময় মনে রাখবে।",
+ jarvisMemNotes:"নোট",jarvisMemProjects:"প্রজেক্ট",jarvisMemPrefs:"পছন্দ",jarvisMemReminders:"রিমাইন্ডার",
+ jarvisMemoryPlaceholder:"যেমন: আমার দোকানের নাম সেরা এন্টারপ্রাইজ...",jarvisMemorySave:"মেমোরি সেভ",
+ jarvisMemoryEmpty:"এখনো কোনো মেমোরি সেভ করা হয়নি।",
+ jarvisFileTooLarge:"সর্বোচ্চ ৬ MB পর্যন্ত ফাইল সংযুক্ত করা যাবে।",
+ jarvisSources:"তথ্যসূত্র",
  jarvisVoiceOff:"ভয়েস বন্ধ",jarvisVoiceOn:"ভয়েস চালু",jarvisClear:"চ্যাট মুছুন",
- jarvisChipData:"ব্যবসার ডেটা বিশ্লেষণ",jarvisChipDue:"বাকি তাগাদা মেসেজ",
- jarvisChipSecurity:"সিকিউরিটি ও সেফটি",jarvisChipTasks:"ডেইলি টাস্ক ম্যানেজার",
- jarvisChipPc:"PC ও টেক সাপোর্ট",
- jarvisPlaceholder:"Jarvis-কে জিজ্ঞাসা করুন (ব্যবসা, ডেটা, সিকিউরিটি বা টাস্ক)...",
+ jarvisChipData:"ব্যবসার সারসংক্ষেপ",jarvisChipStock:"কম স্টক ও প্ল্যান",
+ jarvisChipWallet:"বিকাশ ও নগদ অডিট",jarvisChipDue:"বাকি তাগাদা মেসেজ",
+ jarvisChipFile:"রসিদ / ফাইল বিশ্লেষণ",jarvisChipSearch:"লাইভ ওয়েব সার্চ",
+ jarvisPlaceholder:"Jarvis-কে বলুন বা ছবি/ফাইল সংযুক্ত করুন (যেমন: বিক্রি, বাকি, বিকাশ বা সার্চ)...",
  jarvisSend:"পাঠান",jarvisThinking:"Jarvis চিন্তা করছে...",jarvisCopy:"কপি",jarvisCopied:"কপি হয়েছে",
- jarvisWelcome:"হ্যালো! আমি Jarvis — আপনার ব্যবসার AI, Security, Data এবং Personal Management সহকারী। আপনার স্টক, বিক্রি, বাকি খাতা, নিরাপত্তা বা কম্পিউটার সার্ভিস নিয়ে যেকোনো প্রশ্ন করতে পারেন।",
- jarvisPromptData:"আমার বর্তমান ব্যবসা, স্টক, বিক্রি, লাভ ও বাকি হিসাবের সংক্ষিপ্ত বিশ্লেষণ এবং করণীয় পরামর্শ দাও।",
+ jarvisWelcome:"হ্যালো! আমি JARVIS — আপনার ব্যবসার স্মার্ট AI কো-পাইলট। এখন আমি আপনার ইনভেন্টরি, বিক্রি, বিকাশ/নগদ হিসাব, বাকি খাতা ও সেটিংস সরাসরি পরিচালনা করতে পারি, পাশাপাশি রসিদ/ছবি/PDF বিশ্লেষণ, লাইভ ওয়েব সার্চ এবং আপনার দীর্ঘমেয়াদী মেমোরি মনে রাখতে পারি।",
+ jarvisPromptData:"আমার বর্তমান ব্যবসা, স্টক, বিক্রি, লাভ, বিকাশ/নগদ ও বাকি হিসাবের পরিষ্কার বিশ্লেষণ এবং আজকের করণীয় বলো।",
+ jarvisPromptStock:"আমার দোকানে কোন কোন পণ্যের স্টক কম আছে তা দেখো এবং রিস্টক ও বিক্রির সহজ প্ল্যান তৈরি করে দাও।",
+ jarvisPromptWallet:"আমার বর্তমান বিকাশ ও নগদ এজেন্ট হিসাব ও পেমেন্টগুলোর অডিট করে করণীয় পরামর্শ দাও।",
  jarvisPromptDue:"বাকি খাতার গ্রাহকদের পাঠানোর জন্য ভদ্র ও পেশাদার বাংলা তাগাদা মেসেজের টেমপ্লেট লিখে দাও।",
- jarvisPromptSecurity:"দোকানের হিসাব, Gmail, বিকাশ/নগদ এজেন্ট এবং Cloud Storage নিরাপদ রাখার জন্য গুরুত্বপূর্ণ সিকিউরিটি চেকলিস্ট দাও।",
- jarvisPromptTasks:"আজকের ব্যবসার জন্য একটি কার্যকর ডেইলি টাস্ক ও সময় ব্যবস্থাপনা প্ল্যান তৈরি করে দাও।",
- jarvisPromptPc:"Windows পিসি স্লো হলে বা প্রিন্টার/নেটওয়ার্ক সমস্যা হলে দ্রুত সমাধানের ধাপগুলো বলো।",
+ jarvisPromptFile:"সংযুক্ত ফাইল বা রসিদটি বিশ্লেষণ করো (অথবা ফাইল না থাকলে কী কী ফাইল আমি তোমাকে দিতে পারি তা বলো)।",
+ jarvisPromptSearch:"বাংলাদেশে ছোট ইলেকট্রনিক্স ও কম্পিউটার দোকানের বিক্রি ও কাস্টমার বাড়ানোর আধুনিক কার্যকর উপায় খুঁজো।",
+ jarvisLiveProducts:"পণ্য",jarvisLiveSales:"বিক্রি",jarvisLiveDue:"বাকি",jarvisLiveBkash:"বিকাশ ব্যালেন্স",jarvisLiveNagad:"নগদ ব্যালেন্স",
+ confirmAction:"নিশ্চিত করুন",dialogConfirmTitle:"নিশ্চিত করুন",dialogPromptTitle:"তথ্য দিন",
  jarvisVoiceUnsupported:"এই ব্রাউজারে ভয়েস ইনপুট সমর্থিত নয়।",jarvisYou:"আপনি"
 });
 Object.assign(translations.en,{
  aiAgentMenu:"AI Agent (Jarvis)",jarvisTitle:"AI Agent — Jarvis",
- jarvisSubtitle:"All-in-one AI, Security, Data & Personal Management Assistant.",
+ jarvisSubtitle:"Powered by Google AI Studio (Gemini) — all-in-one business co-pilot.",
+ jarvisSearchOn:"Web Search On",jarvisSearchOff:"Web Search Off",jarvisMemoryBtn:"Memory",
+ jarvisMemoryTitle:"Jarvis Long-Term Memory",
+ jarvisMemoryHint:"Save key business rules, preferences, or reminders here so Jarvis always remembers them.",
+ jarvisMemNotes:"Notes",jarvisMemProjects:"Projects",jarvisMemPrefs:"Preferences",jarvisMemReminders:"Reminders",
+ jarvisMemoryPlaceholder:"e.g. My shop name is Sera Enterprise...",jarvisMemorySave:"Save Memory",
+ jarvisMemoryEmpty:"No saved memories yet.",
+ jarvisFileTooLarge:"Please choose a file up to 6 MB.",
+ jarvisSources:"Sources",
  jarvisVoiceOff:"Voice Off",jarvisVoiceOn:"Voice On",jarvisClear:"Clear Chat",
- jarvisChipData:"Business Data Analysis",jarvisChipDue:"Due Reminder Draft",
- jarvisChipSecurity:"Security & Safety",jarvisChipTasks:"Daily Task Manager",
- jarvisChipPc:"PC & Tech Support",
- jarvisPlaceholder:"Ask Jarvis (business, data, security, or tasks)...",
+ jarvisChipData:"Business Summary",jarvisChipStock:"Low Stock & Plan",
+ jarvisChipWallet:"bKash & Nagad Audit",jarvisChipDue:"Due Reminder Draft",
+ jarvisChipFile:"Receipt / File Scan",jarvisChipSearch:"Live Web Search",
+ jarvisPlaceholder:"Ask Jarvis or attach a file/photo (sales, dues, bKash, or search)...",
  jarvisSend:"Send",jarvisThinking:"Jarvis is thinking...",jarvisCopy:"Copy",jarvisCopied:"Copied",
- jarvisWelcome:"Hello! I am Jarvis — your all-in-one AI, Security, Data, and Personal Management assistant for Sera Business Hub. Ask me anything about your inventory, sales, due ledger, security, or PC troubleshooting.",
- jarvisPromptData:"Analyze my current business inventory, sales, profit, and due ledger, and suggest next actions.",
+ jarvisWelcome:"Hello! I am JARVIS — your flagship AI Co-Pilot in Sera Business Hub. I can directly control inventory, sales, bKash/Nagad ledgers, due accounts, and settings, analyze attached receipts/images/PDFs, run live Google searches, and remember your long-term notes.",
+ jarvisPromptData:"Analyze my current business inventory, sales, profit, bKash/Nagad balances, and due ledger, and suggest next actions.",
+ jarvisPromptStock:"Check which products are low on stock and suggest a practical restocking and sales priority plan.",
+ jarvisPromptWallet:"Audit my current bKash and Nagad agent numbers and recommend cash-flow improvements.",
  jarvisPromptDue:"Write polite and professional customer due reminder messages I can send via SMS or WhatsApp.",
- jarvisPromptSecurity:"Give me an essential security checklist for my business accounts, bKash/Nagad records, and Cloud Storage.",
- jarvisPromptTasks:"Create an actionable daily task and personal management plan for running my shop today.",
- jarvisPromptPc:"List quick troubleshooting steps for a slow Windows PC, printer setup, or network issue.",
+ jarvisPromptFile:"Analyze my attached receipt or file if present, or summarize what insights you can extract from files and photos.",
+ jarvisPromptSearch:"Search for practical digital marketing and customer retention tips for small electronics and computer shops.",
+ jarvisLiveProducts:"Products",jarvisLiveSales:"Sales",jarvisLiveDue:"Due",jarvisLiveBkash:"bKash Bal",jarvisLiveNagad:"Nagad Bal",
+ confirmAction:"Confirm",dialogConfirmTitle:"Confirm Action",dialogPromptTitle:"Enter Details",
  jarvisVoiceUnsupported:"Voice input is not supported in this browser.",jarvisYou:"You"
-});
-Object.assign(translations.bn,{
- reyaMenu:"Reya AI",reyaTitle:"Reya AI",
- reyaSubtitle:"ফাইল বিশ্লেষণ, ওয়েব সার্চ, দীর্ঘমেয়াদী মেমোরি ও টাস্ক অ্যাসিস্ট্যান্ট।",
- reyaSearchOn:"ওয়েব সার্চ চালু",reyaSearchOff:"ওয়েব সার্চ বন্ধ",reyaMemoryBtn:"মেমোরি",
- reyaMemoryTitle:"Reya দীর্ঘমেয়াদী মেমোরি",
- reyaMemoryHint:"আপনার গুরুত্বপূর্ণ তথ্য এখানে সেভ করলে Reya পরবর্তী কথোপকথনে মনে রাখবে।",
- reyaMemNotes:"নোট",reyaMemProjects:"প্রজেক্ট",reyaMemPrefs:"পছন্দ",reyaMemReminders:"রিমাইন্ডার",
- reyaMemoryPlaceholder:"যেমন: আমার দোকানের নাম সেরা এন্টারপ্রাইজ...",reyaMemorySave:"মেমোরি সেভ",
- reyaChipFile:"ফাইল / ছবি বিশ্লেষণ",reyaChipSearch:"ওয়েব রিসার্চ",reyaChipCode:"কোড ও টেক হেল্প",
- reyaChipPlan:"টাস্ক প্ল্যান ও রিমাইন্ডার",reyaChipMemo:"বিজনেস মেমো / ইমেইল",
- reyaPlaceholder:"Reya-কে জিজ্ঞাসা করুন বা ফাইল/ছবি সংযুক্ত করুন...",
- reyaThinking:"Reya চিন্তা করছে...",
- reyaWelcome:"হ্যালো! আমি REYA — আপনার ফাইল বিশ্লেষণ, ওয়েব রিসার্চ, মেমোরি ও টাস্ক অ্যাসিস্ট্যান্ট। নিচের পিন বাটন দিয়ে ছবি, PDF বা টেক্সট ফাইল সংযুক্ত করতে পারেন অথবা সরাসরি প্রশ্ন করতে পারেন।",
- reyaPromptFile:"আমি একটি ফাইল বা রসিদের ছবি দিলে তা কীভাবে বিশ্লেষণ করবে? সংযুক্ত ফাইল থাকলে সেটি এখনই বিশ্লেষণ করো।",
- reyaPromptSearch:"বাংলাদেশে ছোট কম্পিউটার ও ইলেকট্রনিক্স দোকানের বিক্রি ও কাস্টমার বাড়ানোর আধুনিক ৫টি কার্যকর উপায় খুঁজো।",
- reyaPromptCode:"ওয়েব অ্যাপ বা Windows পিসি অটোমেশন ও ডাটা ব্যাকআপের জন্য সেরা সহজ প্র্যাকটিসগুলো বলো।",
- reyaPromptPlan:"আজকের কাজের জন্য আমার একটি পরিষ্কার অগ্রাধিকারভিত্তিক টাস্ক প্ল্যান তৈরি করে দাও।",
- reyaPromptMemo:"একজন নিয়মিত কাস্টমারের জন্য একটি পেশাদার কৃতজ্ঞতা ও নতুন পণ্যের অফার মেসেজ লিখে দাও।",
- reyaFileTooLarge:"সর্বোচ্চ ৬ MB পর্যন্ত ফাইল সংযুক্ত করা যাবে।",
- reyaMemoryEmpty:"এখনো কোনো মেমোরি সেভ করা হয়নি।",
- reyaSources:"তথ্যসূত্র"
-});
-Object.assign(translations.en,{
- reyaMenu:"Reya AI",reyaTitle:"Reya AI",
- reyaSubtitle:"File Analysis, Web Search, Long-Term Memory & Task Assistant.",
- reyaSearchOn:"Web Search On",reyaSearchOff:"Web Search Off",reyaMemoryBtn:"Memory",
- reyaMemoryTitle:"Reya Long-Term Memory",
- reyaMemoryHint:"Save key facts here and Reya will remember them across conversations.",
- reyaMemNotes:"Notes",reyaMemProjects:"Projects",reyaMemPrefs:"Preferences",reyaMemReminders:"Reminders",
- reyaMemoryPlaceholder:"e.g. My shop name is Sera Enterprise...",reyaMemorySave:"Save Memory",
- reyaChipFile:"Analyze File / Image",reyaChipSearch:"Web Research",reyaChipCode:"Code & Tech Help",
- reyaChipPlan:"Task Plan & Reminders",reyaChipMemo:"Business Memo / Email",
- reyaPlaceholder:"Ask Reya anything or attach a file/image...",
- reyaThinking:"Reya is thinking...",
- reyaWelcome:"Hello! I am REYA — your AI assistant for file analysis, live web research, long-term memory, and task planning. Use the clip button to attach an image, PDF, or code/text file, or ask any question.",
- reyaPromptFile:"Analyze my attached file if present, or summarize what file types and insights you can extract for me.",
- reyaPromptSearch:"Search for practical digital marketing and inventory tips for small electronics and print shops.",
- reyaPromptCode:"Share clean best practices for automating backups and troubleshooting common web or PC issues.",
- reyaPromptPlan:"Create a focused, prioritized daily task plan and reminder checklist for me today.",
- reyaPromptMemo:"Draft a concise, polite thank-you and promotional follow-up message for a returning customer.",
- reyaFileTooLarge:"Please choose a file up to 6 MB.",
- reyaMemoryEmpty:"No saved memories yet.",
- reyaSources:"Sources"
 });
 Object.assign(translations.bn,{
  paymentMethod:"পেমেন্ট মেথড",payCash:"নগদ (Cash)",payBkash:"বিকাশ (bKash)",payNagad:"নগদ (Nagad)",payDue:"বাকি (Due)",
@@ -445,7 +545,7 @@ Object.assign(translations.bn,{
  adminToneInfo:"তথ্য (Info)",adminToneSuccess:"সুখবর (Success)",adminToneWarning:"সতর্কতা (Warning)",
  adminMaintenanceToggle:"মেইনটেন্যান্স নোটিশ চালু করুন",adminMaintenancePlaceholder:"মেইনটেন্যান্স বার্তা (ঐচ্ছিক)",
  adminMaintenanceDefault:"সিস্টেম আপডেট / মেইনটেন্যান্স কাজ চলছে।",
- adminToggleCloud:"ক্লাউড ফাইল আপলোড চালু",adminToggleAi:"Jarvis ও Reya AI চালু",adminToggleOnline:"অনলাইন পণ্য তালিকা চালু",
+ adminToggleCloud:"ক্লাউড ফাইল আপলোড চালু",adminToggleAi:"Jarvis AI চালু",adminToggleOnline:"অনলাইন পণ্য তালিকা চালু",
  adminSupportPhone:"হেল্পলাইন / সাপোর্ট ফোন",adminSupportEmail:"সাপোর্ট ইমেইল",
  adminSaveSite:"সেটিং সেভ করুন",adminSettingsSaved:"সাইট কন্ট্রোল সফলভাবে সেভ হয়েছে।",
  adminBusinessOverview:"ব্যবসার সারসংক্ষেপ ও ব্যাকআপ",adminLowStock:"কম স্টক সতর্কতা (≤ ৫টি)",
@@ -476,7 +576,7 @@ Object.assign(translations.en,{
  adminToneInfo:"Info",adminToneSuccess:"Success",adminToneWarning:"Warning",
  adminMaintenanceToggle:"Enable maintenance banner",adminMaintenancePlaceholder:"Maintenance message (optional)",
  adminMaintenanceDefault:"Scheduled maintenance is currently in progress.",
- adminToggleCloud:"Enable Cloud Storage uploads",adminToggleAi:"Enable Jarvis & Reya AI",adminToggleOnline:"Enable Online Product Catalog",
+ adminToggleCloud:"Enable Cloud Storage uploads",adminToggleAi:"Enable Jarvis AI",adminToggleOnline:"Enable Online Product Catalog",
  adminSupportPhone:"Support / Helpline Phone",adminSupportEmail:"Support Email",
  adminSaveSite:"Save Controls",adminSettingsSaved:"Site controls saved successfully.",
  adminBusinessOverview:"Business Snapshot & Backup",adminLowStock:"Low Stock Alerts (≤ 5 units)",
@@ -588,6 +688,118 @@ Object.assign(translations.en,{
  walletDashBalance:"Auto Balance",walletHisabSaved:"Accounting & commission settings saved.",
  walletOpeningPrefix:"Opening",walletCommissionWord:"Commission"
 });
+Object.assign(translations.bn,{
+ adminSubSettingsTitle:"সাবস্ক্রিপশন ও পেমেন্ট সেটিং (৭ দিন ফ্রি + ৳২০০/সপ্তাহ)",
+ adminSubToggle:"৭ দিন ফ্রি ট্রায়াল ও সাপ্তাহিক পেমেন্ট লক চালু",
+ adminSubTrialDaysLabel:"ফ্রি ট্রায়াল (দিন)",
+ adminSubPriceLabel:"সাপ্তাহিক ফি (৳)",
+ adminSubBkashPlaceholder:"পেমেন্ট গ্রহণের বিকাশ নম্বর (01XXXXXXXXX)",
+ adminSubNagadPlaceholder:"পেমেন্ট গ্রহণের নগদ নম্বর (01XXXXXXXXX)",
+ adminSubDashboardTitle:"সাবস্ক্রিপশন ও বিকাশ/নগদ পেমেন্টসমূহ",
+ adminSubRevenue:"মোট আয়",
+ adminSubPaidUsers:"সক্রিয় পেইড",
+ adminSubTrialUsers:"ফ্রি ট্রায়াল",
+ adminSubExpiredUsers:"মেয়াদ শেষ",
+ adminSubPaymentsHeading:"সাম্প্রতিক বিকাশ ও নগদ পেমেন্ট",
+ adminSubAccountsHeading:"সকল ইউজার সাবস্ক্রিপশন",
+ subModalTitle:"সাবস্ক্রিপশন ও পেমেন্ট",
+ subPlanHeadline:"৭ দিন সম্পূর্ণ ফ্রি ট্রায়াল · তারপর প্রতি সপ্তাহ (৭ দিন) ৳২০০",
+ subPayInstruction:"উপরের নম্বরে Send Money / Payment করে নিচে আপনার নম্বর ও TrxID দিলে অ্যাপ অটোমেটিক চালু হবে।",
+ subSelectWeeks:"প্যাকেজ মেয়াদ",
+ subSenderPlaceholder:"আপনার বিকাশ/নগদ নম্বর (01XXXXXXXXX)",
+ subTrxPlaceholder:"Transaction ID (TrxID যেমন: BKA9X7Y2K1)",
+ subPaySubmitBtn:"পেমেন্ট নিশ্চিত ও অটো-চালু করুন",
+ subHistoryTitle:"আমার পেমেন্ট হিস্ট্রি",
+ subPillGuest:"৭ দিন ফ্রি ট্রায়াল",
+ subPillTrial:"ফ্রি: {days} দিন বাকি",
+ subPillPaid:"সক্রিয়: {days} দিন বাকি",
+ subPillExpired:"মেয়াদ শেষ — পেমেন্ট করুন",
+ subPillAdmin:"অ্যাডমিন আনলিমিটেড",
+ subPillFree:"সবার জন্য ফ্রি",
+ subStatusGuest:"লগইন করলে আপনার {trialDays} দিনের ফ্রি ট্রায়াল শুরু হবে। তারপর প্রতি সপ্তাহে ৳{price}।",
+ subStatusTrial:"আপনার ফ্রি ট্রায়াল চলছে — আর {days} দিন বাকি (শেষ: {date})।",
+ subStatusPaid:"আপনার পেইড সাবস্ক্রিপশন সক্রিয় — আর {days} দিন বাকি (মেয়াদ: {date})।",
+ subStatusExpired:"আপনার ফ্রি ট্রায়াল বা সাপ্তাহিক মেয়াদ শেষ হয়েছে। অ্যাপ ও ওয়েবসাইট চালু রাখতে ৳{price} পেমেন্ট করুন।",
+ subStatusAdmin:"অ্যাডমিন অ্যাকাউন্ট — কোনো পেমেন্ট বা মেয়াদ লক প্রযোজ্য নয়।",
+ subStatusFree:"বর্তমানে সাবস্ক্রিপশন লক বন্ধ আছে (সবার জন্য উন্মুক্ত)।",
+ subReceiverMissing:"অ্যাডমিন এখনো {method} নম্বর সেট করেননি। অ্যাডমিন প্যানেল থেকে নম্বর যোগ করুন অথবা সরাসরি TrxID দিন।",
+ subReceiverPrefix:"{method} ({type}) নম্বর:",
+ subPaySuccess:"পেমেন্ট সফল হয়েছে! অ্যাপ ও ওয়েবসাইট অটোমেটিক চালু হয়ে গেছে।",
+ subLockedNotice:"৭ দিনের ফ্রি সময় শেষ হয়েছে — চালু করতে বিকাশ বা নগদে পেমেন্ট করুন।",
+ subWeekOption:"{weeks} সপ্তাহ ({days} দিন) — ৳{amount}",
+ subCopied:"নম্বর কপি হয়েছে",
+ subColUser:"ইউজার",
+ subColStatus:"অবস্থা",
+ subColExpires:"মেয়াদ শেষ",
+ subColMethod:"মেথড",
+ subColPhone:"প্রেরক নম্বর",
+ subColAmount:"টাকা",
+ subGrantBtn:"+৭ দিন দিন",
+ subRevokeBtn:"বাতিল করুন",
+ subRevokeConfirm:"এই পেমেন্টটি বাতিল (Revoke) করলে ইউজারের মেয়াদ কমে যাবে। নিশ্চিত?",
+ subGrantDone:"ইউজারের মেয়াদ +৭ দিন বাড়ানো হয়েছে।",
+ subRevokedDone:"পেমেন্ট বাতিল করা হয়েছে এবং মেয়াদ আপডেট হয়েছে।",
+ subBadgePaid:"পেইড",
+ subBadgeTrial:"ট্রায়াল",
+ subBadgeExpired:"মেয়াদ শেষ",
+ subBadgeRevoked:"বাতিল"
+});
+Object.assign(translations.en,{
+ adminSubSettingsTitle:"Subscription & Payment Settings (7 Days Free + ৳200/week)",
+ adminSubToggle:"Enable 7-day free trial & weekly payment lock",
+ adminSubTrialDaysLabel:"Free Trial (Days)",
+ adminSubPriceLabel:"Weekly Fee (৳)",
+ adminSubBkashPlaceholder:"Receiving bKash Number (01XXXXXXXXX)",
+ adminSubNagadPlaceholder:"Receiving Nagad Number (01XXXXXXXXX)",
+ adminSubDashboardTitle:"Subscriptions & bKash / Nagad Payments",
+ adminSubRevenue:"Total Revenue",
+ adminSubPaidUsers:"Active Paid",
+ adminSubTrialUsers:"Free Trial",
+ adminSubExpiredUsers:"Expired",
+ adminSubPaymentsHeading:"Recent bKash & Nagad Payments",
+ adminSubAccountsHeading:"All User Subscriptions",
+ subModalTitle:"Subscription & Payment",
+ subPlanHeadline:"7 Days Full Free Trial · Then ৳200 / Week (7 Days)",
+ subPayInstruction:"Send Money / Payment to the number above, then enter your sender number & TrxID below to unlock automatically.",
+ subSelectWeeks:"Package Duration",
+ subSenderPlaceholder:"Your bKash/Nagad Number (01XXXXXXXXX)",
+ subTrxPlaceholder:"Transaction ID (e.g. BKA9X7Y2K1)",
+ subPaySubmitBtn:"Confirm Payment & Auto-Activate",
+ subHistoryTitle:"My Payment History",
+ subPillGuest:"7 Days Free Trial",
+ subPillTrial:"Trial: {days}d left",
+ subPillPaid:"Active: {days}d left",
+ subPillExpired:"Expired — Pay ৳200",
+ subPillAdmin:"Admin Unlimited",
+ subPillFree:"Free Access",
+ subStatusGuest:"Sign in to start your {trialDays}-day free trial, then ৳{price} per week.",
+ subStatusTrial:"Your free trial is active — {days} day(s) left (ends {date}).",
+ subStatusPaid:"Your weekly subscription is active — {days} day(s) left (until {date}).",
+ subStatusExpired:"Your trial or weekly plan has expired. Pay ৳{price} via bKash or Nagad to unlock automatically.",
+ subStatusAdmin:"Admin account — never locked.",
+ subStatusFree:"Subscription enforcement is currently disabled.",
+ subReceiverMissing:"Receiving {method} number is not configured yet in Admin Panel.",
+ subReceiverPrefix:"{method} ({type}) Number:",
+ subPaySuccess:"Payment verified! Your app and website are now active automatically.",
+ subLockedNotice:"Your 7-day trial has ended — pay via bKash or Nagad to unlock.",
+ subWeekOption:"{weeks} Week(s) ({days} Days) — ৳{amount}",
+ subCopied:"Number copied",
+ subColUser:"User",
+ subColStatus:"Status",
+ subColExpires:"Expires",
+ subColMethod:"Method",
+ subColPhone:"Sender Phone",
+ subColAmount:"Amount",
+ subGrantBtn:"+7 Days",
+ subRevokeBtn:"Revoke",
+ subRevokeConfirm:"Revoke this payment and deduct its days from the user?",
+ subGrantDone:"Granted +7 days to the user.",
+ subRevokedDone:"Payment revoked and access updated.",
+ subBadgePaid:"Paid",
+ subBadgeTrial:"Trial",
+ subBadgeExpired:"Expired",
+ subBadgeRevoked:"Revoked"
+});
 const bangladeshDistricts=[
  ["barguna","বরগুনা","Barguna"],["barishal","বরিশাল","Barishal"],["bhola","ভোলা","Bhola"],["jhalokati","ঝালকাঠি","Jhalokati"],["patuakhali","পটুয়াখালী","Patuakhali"],["pirojpur","পিরোজপুর","Pirojpur"],
  ["bandarban","বান্দরবান","Bandarban"],["brahmanbaria","ব্রাহ্মণবাড়িয়া","Brahmanbaria"],["chandpur","চাঁদপুর","Chandpur"],["chattogram","চট্টগ্রাম","Chattogram"],["cumilla","কুমিল্লা","Cumilla"],["coxsbazar","কক্সবাজার","Cox's Bazar"],["feni","ফেনী","Feni"],["khagrachhari","খাগড়াছড়ি","Khagrachhari"],["lakshmipur","লক্ষ্মীপুর","Lakshmipur"],["noakhali","নোয়াখালী","Noakhali"],["rangamati","রাঙামাটি","Rangamati"],
@@ -649,7 +861,7 @@ async function loadOnlineProducts(district){
  try{
   const wsDocs=await fetchWorkspaceDocs("onlineProducts","?district="+encodeURIComponent(district)).catch(()=>[]);
   let fbDocs=[];
-  if(db){
+  if(db&&fbGetDocs&&fbQuery&&fbCollection&&fbWhere){
    try{
     const snapshot=await fbGetDocs(fbQuery(fbCollection(db,"onlineProducts"),fbWhere("district","==",district)));
     fbDocs=snapshot.docs.map(item=>({id:item.id,...item.data()}));
@@ -932,9 +1144,9 @@ function applyLanguage(){
  renderProductPages();renderCachedModules();updateComputerPrice();
  applySiteBanner();renderAdminBusinessStats();
  if(adminOverviewCache)renderAdminOverview(adminOverviewCache);
+ renderSubscriptionUi();
  if(!jarvisHistory.length)renderJarvisMessages();
- if(!reyaHistory.length)renderReyaMessages();
- if(reyaInitialized)renderReyaMemory();
+ if(jarvisInitialized){renderJarvisMemory();updateJarvisLiveBar();}
 }
 const loginBtn=$("login-btn"),logoutBtn=$("logout-btn"),userProfile=$("user-profile"),userName=$("user-name"),userPhoto=$("user-photo");
 const modal=$("modal"),addBtn=$("add-btn"),closeModalBtn=$("close-modal"),form=$("add-product-form"),tableBody=$("product-tbody"),downloadPdfBtn=$("download-pdf-btn");
@@ -951,8 +1163,18 @@ $("cs-color").addEventListener("change",updateComputerPrice);
 $("cs-qty").addEventListener("input",updateComputerPrice);
  $("cs-name").addEventListener("change",updateComputerPrice);
 updateComputerPrice();
-["document-pages","document-page-rate"].forEach(id=>$(id).addEventListener("input",updateSchoolDocumentTotal));
+["document-pages","document-page-rate"].forEach(id=>$(id)?.addEventListener("input",updateSchoolDocumentTotal));
 updateSchoolDocumentTotal();
+$("school-add-btn")?.addEventListener("click",()=>{
+ showPage("school");
+ $("school-form")?.scrollIntoView({behavior:"smooth",block:"center"});
+ $("school-name")?.focus();
+});
+$("print-add-btn")?.addEventListener("click",()=>{
+ showPage("print");
+ $("print-form")?.scrollIntoView({behavior:"smooth",block:"center"});
+ $("print-name")?.focus();
+});
 
 const DEFAULT_AVATAR_SVG="data:image/svg+xml;utf8,"+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="32" fill="#4f64e8"/><circle cx="32" cy="24" r="11" fill="#fff"/><path d="M14 54c3-11 12-16 18-16s15 5 18 16" fill="#fff"/></svg>');
 let toastTimer=null,authLoginBusy=false,lastAuthError=null;
@@ -965,7 +1187,67 @@ function showToast(msg,tone="info",ms=4200){
  if(toastTimer)clearTimeout(toastTimer);
  toastTimer=setTimeout(()=>{el.hidden=true},ms);
 }
+window.showAppToast=showToast;
 function alert(msg){showToast(String(msg||""),"error",4200)}
+let activeDialogResolver=null;
+function closeAppDialog(result){
+ const m=$("app-dialog-modal");
+ if(m)m.style.display="none";
+ const resolve=activeDialogResolver;
+ activeDialogResolver=null;
+ if(resolve)resolve(result);
+}
+function openAppDialog({title="",message="",promptMode=false,defaultValue="",placeholder="",danger=false}){
+ const m=$("app-dialog-modal"),titleEl=$("app-dialog-title"),msgEl=$("app-dialog-message"),inputEl=$("app-dialog-input"),confirmBtn=$("app-dialog-confirm");
+ if(!m||!titleEl||!msgEl||!inputEl||!confirmBtn){
+  return Promise.resolve(promptMode?null:false);
+ }
+ if(activeDialogResolver)closeAppDialog(promptMode?null:false);
+ return new Promise(resolve=>{
+  activeDialogResolver=resolve;
+  titleEl.textContent=title||(promptMode?t("dialogPromptTitle"):t("dialogConfirmTitle"));
+  msgEl.textContent=String(message||"");
+  inputEl.hidden=!promptMode;
+  inputEl.required=promptMode;
+  inputEl.value=promptMode?String(defaultValue??""):"";
+  inputEl.placeholder=placeholder||"";
+  confirmBtn.classList.toggle("danger",Boolean(danger));
+  confirmBtn.textContent=t("confirmAction");
+  m.style.display="flex";
+  setTimeout(()=>{if(promptMode)inputEl.focus();else confirmBtn.focus();},20);
+ });
+}
+function showConfirmDialog(message,opts={}){
+ return openAppDialog({title:opts.title||t("dialogConfirmTitle"),message,promptMode:false,danger:Boolean(opts.danger)});
+}
+function showPromptDialog(message,defaultValue="",opts={}){
+ return openAppDialog({title:opts.title||t("dialogPromptTitle"),message,promptMode:true,defaultValue,placeholder:opts.placeholder||"",danger:false});
+}
+$("app-dialog-form")?.addEventListener("submit",e=>{
+ e.preventDefault();
+ const inputEl=$("app-dialog-input");
+ const isPrompt=inputEl&&!inputEl.hidden;
+ closeAppDialog(isPrompt?inputEl.value:true);
+});
+$("app-dialog-cancel")?.addEventListener("click",()=>{
+ const inputEl=$("app-dialog-input");
+ const isPrompt=inputEl&&!inputEl.hidden;
+ closeAppDialog(isPrompt?null:false);
+});
+$("app-dialog-modal")?.addEventListener("click",e=>{
+ if(e.target===$("app-dialog-modal")){
+  const inputEl=$("app-dialog-input");
+  const isPrompt=inputEl&&!inputEl.hidden;
+  closeAppDialog(isPrompt?null:false);
+ }
+});
+document.addEventListener("keydown",e=>{
+ if(e.key==="Escape"&&activeDialogResolver){
+  const inputEl=$("app-dialog-input");
+  const isPrompt=inputEl&&!inputEl.hidden;
+  closeAppDialog(isPrompt?null:false);
+ }
+});
 function setInlineAuthError(msg,showHelpBtn=true){
  const box=$("auth-inline-status");
  if(!box)return;
@@ -1022,6 +1304,7 @@ function closeAuthHelpModal(){
 }
 async function triggerGoogleLogin(useRedirect=false){
  if(authLoginBusy)return;
+ await firebaseInitPromise;
  if(!auth||!provider){
   const err={code:"auth/no-config",message:t("authErrNoKey")};
   setInlineAuthError(t("authErrNoKey"),true);
@@ -1180,6 +1463,7 @@ const handleAuthState=user=>{
     onlineSettingsReady=loadSettings();
     onlineSettingsReady.catch(error=>{console.error("Could not load online settings:",error);settingsStatusKey="";$("settings-status").textContent=t("onlineSettingsLoadError")+error.message});
     loadUserData(); loadAllModules();
+    loadSubscriptionStatus();
   }else{
     authMode="none";
     onlineEnabled=false;onlineDistrict="";onlineSettingsReady=Promise.resolve();
@@ -1200,6 +1484,7 @@ const handleAuthState=user=>{
     if($("total-due-val"))$("total-due-val").textContent="৳0";
     $("school-list").innerHTML="";$("school-questions-list").innerHTML="";$("school-custom-fields").innerHTML="";$("school-documents-list").innerHTML="";$("school-documents-status").textContent="";
     clearModuleListeners();
+    loadSubscriptionStatus();
   }
   if($("page-cloud")?.classList.contains("active"))loadCloudStorage();
   if($("page-admin")?.classList.contains("active"))loadAdminPanel();
@@ -1219,29 +1504,16 @@ async function restoreWorkspaceSession(){
  }catch{}
  return false;
 }
-if(auth){
- getRedirectResult(auth).catch(e=>{
-  const info=describeAuthError(e);
-  setInlineAuthError(info.summary,true);
-  openAuthHelpModal(e);
- });
- onAuthStateChanged(auth,async fbUser=>{
-  if(fbUser){
-   workspaceUser=null;workspaceSessionToken="";
-   handleAuthState(fbUser);
-   return;
-  }
-  const restored=await restoreWorkspaceSession();
-  if(!restored)handleAuthState(null);
- });
-}else{
- restoreWorkspaceSession().then(restored=>{if(!restored)handleAuthState(null)});
-}
+restoreWorkspaceSession().then(restored=>{if(!restored&&!currentUser)handleAuthState(null)});
 
 function requireLogin(){
  if(!currentUser){
   showToast(t("loginRequired"),"warning");
   openAuthModal("login");
+  return false;
+ }
+ if(subscriptionState.locked){
+  openSubPayModal(true);
   return false;
  }
  return true;
@@ -1346,7 +1618,8 @@ function loadUserData(){
  unsubscribeProducts=onSnapshot(qp,snap=>{
   productsData=snap.docs.map(d=>({id:d.id,...d.data()}));
   renderDashboardTable(productsData); renderProductPages(); updateCategoryPages(); renderTotals();
-   if(lastScannedBarcode){updateBarcodeInventoryResult(lastScannedBarcode);showProductPhotoSearch(lastScannedBarcode)}
+  if(lastScannedBarcode){updateBarcodeInventoryResult(lastScannedBarcode);showProductPhotoSearch(lastScannedBarcode)}
+  updateJarvisLiveBar();
  });
  const qs=query(collection(db,"sales"),where("uid","==",currentUser.uid));
  if(unsubscribeSales)unsubscribeSales();
@@ -1372,13 +1645,13 @@ function renderTotals(){
  let stock=0,buy=0,sell=0;productsData.forEach(p=>{stock+=+p.stock||0;buy=(+p.buyPrice||0)*(+p.stock||0)+buy;sell=(+p.sellPrice||0)*(+p.stock||0)+sell});
  $("total-stock").innerHTML=`<strong>${stock}</strong>`;$("total-buy-price").innerHTML=`<strong>৳${buy}</strong>`;$("total-sell-price").innerHTML=`<strong>৳${sell}</strong>`;
 }
-document.addEventListener("click",async e=>{
+ document.addEventListener("click",async e=>{
  const button=e.target.closest(".sell-btn, .del-btn, .stock-btn, .barcode-btn");if(!button)return;
  const id=button.dataset.id;if(!id||!requireLogin())return;const p=productsData.find(x=>x.id===id);if(!p)return;
  try{
   await onlineSettingsReady;
   if(button.classList.contains("barcode-btn")){
-   const value=prompt(t("barcodePrompt"),p.barcode||"");
+   const value=await showPromptDialog(t("barcodePrompt"),p.barcode||"",{title:t("saveBarcode")});
    if(value===null)return;
    const barcode=normalizeBarcode(value);
    if(!barcode)return alert(t("barcodeRequired"));
@@ -1387,9 +1660,9 @@ document.addEventListener("click",async e=>{
    return;
   }
   if(button.classList.contains("sell-btn")){if((+p.stock||0)<=0)return alert(t("stockEnded"));openSellModal(p);return}
-  if(button.classList.contains("del-btn")&&confirm(t("deleteProductPrompt"))){await deleteDoc(doc(db,"products",id));if(onlineEnabled)await deleteOnlineListing(currentUser.uid,id)}
+  if(button.classList.contains("del-btn")&&await showConfirmDialog(t("deleteProductPrompt"),{danger:true})){await deleteDoc(doc(db,"products",id));if(onlineEnabled)await deleteOnlineListing(currentUser.uid,id)}
   if(button.classList.contains("stock-btn")){
-   const quantity=prompt(t("stockPrompt"));
+   const quantity=await showPromptDialog(t("stockPrompt"),"",{title:t("addStock")});
    if(quantity===null)return;
    const amount=Number(quantity);
    if(!Number.isFinite(amount)||amount<=0)return alert(t("invalidStock"));
@@ -1960,6 +2233,7 @@ function calculateWalletAccounting(m,allTx){
 function refreshWalletLedgers(){
  renderAgent("bkash-list",moduleData.bkash,"bkashTransactions");
  renderAgent("nagad-list",moduleData.nagad,"nagadTransactions");
+ updateJarvisLiveBar();
 }
 function renderAgent(id,_unused,coll){
  const isNagad=coll==="nagadTransactions";
@@ -2109,10 +2383,10 @@ document.addEventListener("click",async e=>{
  const button=e.target.closest(".small-btn.danger");if(!button)return;
  try{
   if(button.dataset.schoolQuestionId){
-   if(confirm(t("deletePrompt")))await deleteDoc(doc(db,"schoolFormQuestions",button.dataset.schoolQuestionId));
+   if(await showConfirmDialog(t("deletePrompt"),{danger:true}))await deleteDoc(doc(db,"schoolFormQuestions",button.dataset.schoolQuestionId));
    return;
   }
-  if(!button.dataset.coll||!confirm(t("deletePrompt")))return;
+  if(!button.dataset.coll||!(await showConfirmDialog(t("deletePrompt"),{danger:true})))return;
   if(button.dataset.coll==="schoolDocuments"&&button.dataset.storagePath&&!isWorkspaceMode()&&!button.dataset.storagePath.startsWith("workspaceDocs/"))await deleteObject(ref(storage,button.dataset.storagePath));
   await deleteDoc(doc(db,button.dataset.coll,button.dataset.id));
  }catch(err){alert(t("actionFailed")+err.message)}
@@ -2178,7 +2452,7 @@ $("settings-form").addEventListener("submit",async e=>{
 });
 $("delete-all-data-btn").addEventListener("click",async e=>{
  if(!requireLogin())return;
- if(!confirm(t("deleteAllConfirm")))return;
+ if(!(await showConfirmDialog(t("deleteAllConfirm"),{danger:true})))return;
  const button=e.currentTarget,status=$("delete-all-data-status");
  button.disabled=true;deleteAllStatusKey="deletingData";status.textContent=t(deleteAllStatusKey);
  try{
@@ -2254,14 +2528,17 @@ async function loadSettings(){
 document.querySelectorAll(".nav-item").forEach(item=>item.addEventListener("click",e=>{if(!item.dataset.page)return;e.preventDefault();showPage(item.dataset.page)}));
 function showPage(page){
  if(!page)return;
+ if(currentUser&&subscriptionState.locked&&page!=="admin"){
+  openSubPayModal(true);
+  return;
+ }
  if(page!=="barcode"&&barcodeScanning)stopBarcodeScanner();
  document.querySelectorAll(".nav-item").forEach(x=>x.classList.toggle("active",x.dataset.page===page));
  document.querySelectorAll(".page").forEach(x=>x.classList.remove("active"));
  const p=$("page-"+page);if(p)p.classList.add("active");
  if(page==="product-photos"&&lastScannedBarcode)showProductPhotoSearch(lastScannedBarcode);
  if(page==="cloud")loadCloudStorage();
- if(page==="ai-agent")initJarvisView();
- if(page==="reya-ai")initReyaView();
+ if(page==="ai-agent"){initJarvisView();updateJarvisLiveBar();}
  if(page==="admin")loadAdminPanel();
 }
 const initialHashPage=location.hash.replace(/^#/,"");
@@ -2505,6 +2782,7 @@ async function cloudApi(path,opts={}){
  const headers=await cloudHeaders(opts.headers||{});
  const res=await fetch("/api/cloud/"+path,{...opts,headers});
  const data=await res.json().catch(()=>({}));
+ if(res.status===402&&data.subscriptionRequired&&data.subscription){applySubscriptionState(data.subscription,true)}
  if(!res.ok)throw new Error(data.error||"Request failed");
  return data;
 }
@@ -2583,7 +2861,7 @@ function renderCloudItems(){
   delBtn.textContent=t("delete");
   delBtn.onclick=async e=>{
    e.stopPropagation();
-   if(!confirm(`${folder.name} — ${t("cloudDeleteConfirm")}`))return;
+   if(!(await showConfirmDialog(`${folder.name} — ${t("cloudDeleteConfirm")}`,{danger:true})))return;
    try{await cloudApi("folders/"+folder.id,{method:"DELETE"});await loadCloudStorage()}
    catch(err){setCloudStatus(err.message)}
   };
@@ -2717,7 +2995,7 @@ async function shareCloudFile(file){
  }
 }
 async function deleteCloudFile(file){
- if(!confirm(`${file.name} — ${t("cloudDeleteConfirm")}`))return;
+ if(!(await showConfirmDialog(`${file.name} — ${t("cloudDeleteConfirm")}`,{danger:true})))return;
  try{await cloudApi("delete/"+file.id,{method:"DELETE"});await loadCloudStorage()}
  catch(err){setCloudStatus(err.message)}
 }
@@ -3040,42 +3318,34 @@ async function executeSingleWorkspaceAction(action){
    updateSellModalWalletInfo();
    return language==="en"?"Updated business settings":"ব্যবসার সেটিং সেভ হয়েছে";
   }
-  case "saveReyaMemory":{
+  case "saveJarvisMemory":{
    const note=String(args.note||"").trim();
    if(!note)throw new Error("Memory note required");
    const category=["notes","projects","preferences","reminders"].includes(args.category)?args.category:"notes";
-   if(!reyaMemory.length)loadReyaMemory();
-   reyaMemory.unshift({category,note:note.slice(0,300)});
-   if(reyaMemory.length>30)reyaMemory=reyaMemory.slice(0,30);
-   saveReyaMemoryStore();
-   renderReyaMemory();
-   return language==="en"?`Saved to Reya memory: ${note}`:`Reya মেমোরিতে সেভ হয়েছে: ${note}`;
+   if(!jarvisMemory.length)loadJarvisMemory();
+   jarvisMemory.unshift({category,note:note.slice(0,300)});
+   if(jarvisMemory.length>30)jarvisMemory=jarvisMemory.slice(0,30);
+   saveJarvisMemoryStore();
+   renderJarvisMemory();
+   return language==="en"?`Saved to Jarvis memory: ${note}`:`Jarvis মেমোরিতে সেভ হয়েছে: ${note}`;
   }
   case "controlAssistant":{
-   const target=args.target==="reya"?"reya":"jarvis";
    const act=String(args.action||"");
    if(act==="open"){
-    showPage(target==="reya"?"reya-ai":"ai-agent");
-    return language==="en"?`Switched to ${target}`:`${target} খোলা হয়েছে`;
+    showPage("ai-agent");
+    return language==="en"?"Switched to Jarvis AI":"Jarvis AI খোলা হয়েছে";
    }
    if(act==="voice_on"||act==="voice_off"){
     const on=act==="voice_on";
-    if(target==="reya"){
-     reyaVoiceEnabled=on;
-     const sp=$("reya-tts-toggle")?.querySelector("span");
-     if(sp){sp.dataset.i18n=on?"jarvisVoiceOn":"jarvisVoiceOff";sp.textContent=t(sp.dataset.i18n)}
-    }else{
-     jarvisVoiceEnabled=on;
-     const sp=$("jarvis-tts-toggle")?.querySelector("span");
-     if(sp){sp.dataset.i18n=on?"jarvisVoiceOn":"jarvisVoiceOff";sp.textContent=t(sp.dataset.i18n)}
-    }
+    jarvisVoiceEnabled=on;
+    const sp=$("jarvis-tts-toggle")?.querySelector("span");
+    if(sp){sp.dataset.i18n=on?"jarvisVoiceOn":"jarvisVoiceOff";sp.textContent=t(sp.dataset.i18n)}
     if(!on)window.speechSynthesis?.cancel();
-    return language==="en"?`${target} voice ${on?"enabled":"disabled"}`:`${target} ভয়েস ${on?"চালু":"বন্ধ"} করা হয়েছে`;
+    return language==="en"?`Jarvis voice ${on?"enabled":"disabled"}`:`Jarvis ভয়েস ${on?"চালু":"বন্ধ"} করা হয়েছে`;
    }
    if(act==="clear_chat"){
-    if(target==="reya"){reyaHistory=[];renderReyaMessages()}
-    else{jarvisHistory=[];renderJarvisMessages()}
-    return language==="en"?`Cleared ${target} chat`:`${target} চ্যাট মুছে ফেলা হয়েছে`;
+    jarvisHistory=[];renderJarvisMessages();
+    return language==="en"?"Cleared Jarvis chat":"Jarvis চ্যাট মুছে ফেলা হয়েছে";
    }
    return "Done";
   }
@@ -3097,7 +3367,140 @@ async function executeWorkspaceActions(actions){
  return results;
 }
 
-// AI Agent (Jarvis)
+// AI Agent (Jarvis — Flagship Business & Productivity Co-Pilot)
+function loadJarvisMemory(){
+ try{
+  let parsed=JSON.parse(localStorage.getItem("sera-jarvis-memory")||"null");
+  if(!Array.isArray(parsed)){
+   const legacy=JSON.parse(localStorage.getItem("sera-reya-memory")||"[]");
+   parsed=Array.isArray(legacy)?legacy:[];
+   if(parsed.length)localStorage.setItem("sera-jarvis-memory",JSON.stringify(parsed.slice(0,30)));
+  }
+  jarvisMemory=parsed.filter(x=>x&&typeof x.note==="string");
+ }catch{jarvisMemory=[]}
+}
+function saveJarvisMemoryStore(){
+ try{localStorage.setItem("sera-jarvis-memory",JSON.stringify(jarvisMemory.slice(0,30)))}catch{}
+}
+function renderJarvisMemory(){
+ const countEl=$("jarvis-memory-count"),listEl=$("jarvis-memory-list");
+ if(countEl)countEl.textContent=String(jarvisMemory.length);
+ if(!listEl)return;
+ listEl.replaceChildren();
+ if(!jarvisMemory.length){
+  const empty=document.createElement("span");
+  empty.className="hint";
+  empty.textContent=t("jarvisMemoryEmpty");
+  listEl.appendChild(empty);
+  return;
+ }
+ jarvisMemory.forEach((item,idx)=>{
+  const chip=document.createElement("div");
+  chip.className="jarvis-memory-item";
+  const cat=document.createElement("span");
+  cat.className="jarvis-memory-cat";
+  cat.textContent=item.category||"notes";
+  const txt=document.createElement("span");
+  txt.textContent=item.note;
+  const del=document.createElement("button");
+  del.type="button";
+  del.className="jarvis-copy-btn";
+  del.textContent="✕";
+  del.onclick=()=>{
+   jarvisMemory.splice(idx,1);
+   saveJarvisMemoryStore();
+   renderJarvisMemory();
+  };
+  chip.append(cat,txt,del);
+  listEl.appendChild(chip);
+ });
+}
+function updateJarvisAttachmentChip(){
+ const chip=$("jarvis-file-chip"),nameEl=$("jarvis-file-name");
+ if(!chip||!nameEl)return;
+ if(!jarvisAttachment){chip.hidden=true;nameEl.textContent="";return}
+ chip.hidden=false;
+ nameEl.textContent=jarvisAttachment.name;
+}
+function updateJarvisLiveBar(){
+ const bar=$("jarvis-live-bar");
+ if(!bar)return;
+ const totalSales=salesData.reduce((sum,s)=>sum+(+s.sellPrice||0),0);
+ const totalDue=(moduleData.due||[]).filter(d=>d.status!=="paid").reduce((sum,d)=>sum+(+d.amount||0),0);
+ const bAcct=currentUser?calculateWalletAccounting("bkash",buildMergedWalletTransactions("bkash")):{currentBalance:0};
+ const nAcct=currentUser?calculateWalletAccounting("nagad",buildMergedWalletTransactions("nagad")):{currentBalance:0};
+ const pills=[
+  {label:t("jarvisLiveProducts"),value:String(productsData.length)},
+  {label:t("jarvisLiveSales"),value:"৳"+totalSales},
+  {label:t("jarvisLiveDue"),value:"৳"+totalDue},
+  {label:t("jarvisLiveBkash"),value:"৳"+bAcct.currentBalance},
+  {label:t("jarvisLiveNagad"),value:"৳"+nAcct.currentBalance}
+ ];
+ bar.replaceChildren();
+ pills.forEach(p=>{
+  const el=document.createElement("span");
+  el.className="jarvis-live-pill";
+  const lbl=document.createElement("span");
+  lbl.textContent=p.label+":";
+  const val=document.createElement("strong");
+  val.textContent=p.value;
+  el.append(lbl,val);
+  bar.appendChild(el);
+ });
+}
+function appendFormattedInlineText(parent,line){
+ const regex=/(\*\*[^*]+\*\*|`[^`]+`)/g;
+ let lastIdx=0,match;
+ while((match=regex.exec(line))!==null){
+  if(match.index>lastIdx){
+   parent.appendChild(document.createTextNode(line.slice(lastIdx,match.index)));
+  }
+  const token=match[0];
+  if(token.startsWith("**")){
+   const strong=document.createElement("strong");
+   strong.textContent=token.slice(2,-2);
+   parent.appendChild(strong);
+  }else if(token.startsWith("`")){
+   const code=document.createElement("code");
+   code.textContent=token.slice(1,-1);
+   parent.appendChild(code);
+  }
+  lastIdx=regex.lastIndex;
+ }
+ if(lastIdx<line.length){
+  parent.appendChild(document.createTextNode(line.slice(lastIdx)));
+ }
+}
+function formatJarvisReplyDom(container,text){
+ const lines=String(text||"").split(/\r?\n/);
+ let currentList=null;
+ const flushList=()=>{currentList=null};
+ for(const rawLine of lines){
+  const line=rawLine.trimEnd();
+  const trimmed=line.trim();
+  if(!trimmed){flushList();continue}
+  if(/^#{1,4}\s+/.test(trimmed)){
+   flushList();
+   const h4=document.createElement("h4");
+   h4.textContent=trimmed.replace(/^#{1,4}\s+/,"");
+   container.appendChild(h4);
+  }else if(/^([-*•]|\d+\.)\s+/.test(trimmed)){
+   if(!currentList){
+    currentList=document.createElement("ul");
+    container.appendChild(currentList);
+   }
+   const li=document.createElement("li");
+   appendFormattedInlineText(li,trimmed.replace(/^([-*•]|\d+\.)\s+/,""));
+   currentList.appendChild(li);
+  }else{
+   flushList();
+   const p=document.createElement("p");
+   appendFormattedInlineText(p,trimmed);
+   container.appendChild(p);
+  }
+ }
+ if(!container.childNodes.length)container.textContent=String(text||"");
+}
 function buildJarvisContext(){
  const lowStock=productsData.filter(p=>(+p.stock||0)<=5).slice(0,10).map(p=>({name:p.name,stock:+p.stock||0,sellPrice:+p.sellPrice||0}));
  const dues=(moduleData.due||[]).filter(d=>d.status!=="paid");
@@ -3107,6 +3510,10 @@ function buildJarvisContext(){
  const cashSalesTotal=salesData.filter(s=>normalizePaymentMethod(s.paymentMethod||"cash")==="cash").reduce((sum,s)=>sum+(+s.sellPrice||0),0);
  const bkashSalesTotal=salesData.filter(s=>normalizePaymentMethod(s.paymentMethod||"cash")==="bkash").reduce((sum,s)=>sum+(+s.sellPrice||0),0);
  const nagadSalesTotal=salesData.filter(s=>normalizePaymentMethod(s.paymentMethod||"cash")==="nagad").reduce((sum,s)=>sum+(+s.sellPrice||0),0);
+ const bMerged=currentUser?buildMergedWalletTransactions("bkash"):[];
+ const nMerged=currentUser?buildMergedWalletTransactions("nagad"):[];
+ const bAcct=currentUser?calculateWalletAccounting("bkash",bMerged):{openingBalance:0,totalCashIn:0,totalCashOut:0,totalPayment:0,totalSendMoney:0,totalFloat:0,currentBalance:0,totalCommission:0,commRate:4.1};
+ const nAcct=currentUser?calculateWalletAccounting("nagad",nMerged):{openingBalance:0,totalCashIn:0,totalCashOut:0,totalPayment:0,totalSendMoney:0,totalFloat:0,currentBalance:0,totalCommission:0,commRate:4.1};
  const activePage=document.querySelector(".page.active")?.id?.replace(/^page-/,"")||"dashboard";
  return {
   signedIn:Boolean(currentUser),
@@ -3118,7 +3525,7 @@ function buildJarvisContext(){
   businessName:$("business-name")?.value.trim()||"",
   shopPaymentSettings,
   productsCount:productsData.length,
-  productsSample:productsData.slice(0,25).map(p=>({name:p.name,category:p.category,stock:+p.stock||0,sellPrice:+p.sellPrice||0,barcode:p.barcode||""})),
+  productsSample:productsData.slice(0,20).map(p=>({name:p.name,category:p.category,stock:+p.stock||0,sellPrice:+p.sellPrice||0,barcode:p.barcode||""})),
   totalStock:productsData.reduce((sum,p)=>sum+(+p.stock||0),0),
   lowStockProducts:lowStock,
   salesCount:salesData.length,
@@ -3126,6 +3533,12 @@ function buildJarvisContext(){
   cashSalesTotal,
   bkashSalesTotal,
   nagadSalesTotal,
+  bkashBalance:bAcct.currentBalance,
+  bkashCommission:bAcct.totalCommission,
+  bkashAudit:{...bAcct,txCount:bMerged.length,recent:bMerged.slice(0,8).map(tx=>({type:tx.type,amount:+tx.amount||0,name:tx.name||"",source:tx.source||"agent",createdAt:tx.createdAt||""}))},
+  nagadBalance:nAcct.currentBalance,
+  nagadCommission:nAcct.totalCommission,
+  nagadAudit:{...nAcct,txCount:nMerged.length,recent:nMerged.slice(0,8).map(tx=>({type:tx.type,amount:+tx.amount||0,name:tx.name||"",source:tx.source||"agent",createdAt:tx.createdAt||""}))},
   totalProfit,
   unpaidDueCount:dues.length,
   totalDue,
@@ -3149,18 +3562,19 @@ function renderJarvisMessages(){
   meta.className="jarvis-msg-meta";
   meta.textContent="JARVIS";
   const body=document.createElement("div");
-  body.textContent=t("jarvisWelcome");
+  body.className="jarvis-msg-body";
+  formatJarvisReplyDom(body,t("jarvisWelcome"));
   welcome.append(meta,body);
   box.appendChild(welcome);
   return;
  }
  jarvisHistory.forEach(msg=>{
   const item=document.createElement("article");
-  item.className=`jarvis-msg ${msg.role==="user"?"jarvis-msg-user":"jarvis-msg-bot"}`;
+  item.className=`jarvis-msg ${msg.role==="user"?"jarvis-msg-user":`jarvis-msg-bot${msg.isError?" is-error":""}`}`;
   const meta=document.createElement("div");
   meta.className="jarvis-msg-meta";
   const who=document.createElement("span");
-  who.textContent=msg.role==="user"?t("jarvisYou"):"JARVIS";
+  who.textContent=msg.role==="user"?t("jarvisYou"):(msg.providerLabel?`JARVIS · ${msg.providerLabel}`:"JARVIS");
   meta.appendChild(who);
   if(msg.role==="model"&&msg.text){
    const copyBtn=document.createElement("button");
@@ -3175,8 +3589,28 @@ function renderJarvisMessages(){
    meta.appendChild(copyBtn);
   }
   const body=document.createElement("div");
-  body.textContent=msg.text;
+  body.className="jarvis-msg-body";
+  if(msg.role==="user"){
+   body.textContent=msg.attachmentName?`📎 ${msg.attachmentName}\n${msg.text}`:msg.text;
+  }else{
+   formatJarvisReplyDom(body,msg.text);
+  }
   item.append(meta,body);
+  if(Array.isArray(msg.sources)&&msg.sources.length){
+   const srcWrap=document.createElement("div");
+   srcWrap.className="jarvis-sources";
+   msg.sources.slice(0,6).forEach(s=>{
+    if(!s||typeof s.url!=="string"||!/^https?:\/\//i.test(s.url))return;
+    const link=document.createElement("a");
+    link.className="jarvis-source-link";
+    link.href=s.url;
+    link.target="_blank";
+    link.rel="noopener noreferrer";
+    link.textContent=s.title||s.url;
+    srcWrap.appendChild(link);
+   });
+   if(srcWrap.childNodes.length)item.appendChild(srcWrap);
+  }
   appendActionResultsBox(item,msg.actionResults);
   box.appendChild(item);
  });
@@ -3193,13 +3627,17 @@ function speakJarvisText(text){
 }
 async function sendJarvisMessage(rawText){
  const message=String(rawText||"").trim();
- if(!message||jarvisSending)return;
+ const attachment=jarvisAttachment;
+ if((!message&&!attachment)||jarvisSending)return;
  jarvisSending=true;
  const input=$("jarvis-input"),sendBtn=$("jarvis-send-btn"),box=$("jarvis-messages");
  const priorHistory=jarvisHistory.filter(item=>!item.isError).slice(-12).map(({role,text})=>({role,text}));
- jarvisHistory.push({role:"user",text:message});
+ jarvisHistory.push({role:"user",text:message||(language==="en"?"(File attached)":"(ফাইল সংযুক্ত করা হয়েছে)"),attachmentName:attachment?.name||""});
  renderJarvisMessages();
  if(input)input.value="";
+ jarvisAttachment=null;
+ if($("jarvis-file-input"))$("jarvis-file-input").value="";
+ updateJarvisAttachmentChip();
  if(sendBtn)sendBtn.disabled=true;
 
  const typing=document.createElement("article");
@@ -3209,25 +3647,37 @@ async function sendJarvisMessage(rawText){
  if(box)box.scrollTop=box.scrollHeight;
 
  try{
+  const headers=await subAuthHeaders({"content-type":"application/json"});
   const res=await fetch("/api/ai-agent/chat",{
    method:"POST",
-   headers:{"content-type":"application/json"},
+   headers,
    body:JSON.stringify({
     message,
     history:priorHistory,
+    memory:jarvisMemory,
     language,
+    useSearch:jarvisSearchEnabled,
+    attachment,
     context:buildJarvisContext()
    })
   });
-  const data=await res.json().catch(()=>({}));
-  if(!res.ok)throw new Error(data.error||"AI Agent error");
-  const reply=data.reply||"";
-  const actionResults=await executeWorkspaceActions(data.actions);
-  jarvisHistory.push({role:"model",text:reply,actionResults});
+  const rawBody=await res.text();
+  let data=null;
+  try{data=JSON.parse(rawBody)}catch{}
+  if(res.status===402&&data?.subscriptionRequired&&data?.subscription){applySubscriptionState(data.subscription,true)}
+  if(!res.ok)throw new Error(data?.error||rawBody.slice(0,180)||`HTTP ${res.status}`);
+  if(!data||typeof data!=="object")throw new Error(language==="en"?"Invalid response from Jarvis server.":"Jarvis সার্ভার থেকে সঠিক উত্তর পাওয়া যায়নি।");
+  const reply=String(data.reply||"").trim();
+  const actions=Array.isArray(data.actions)?data.actions:[];
+  if(!reply&&!actions.length)throw new Error(data.error||(language==="en"?"Jarvis returned an empty reply. Please try again.":"Jarvis কোনো উত্তর দেয়নি। অনুগ্রহ করে আবার চেষ্টা করুন।"));
+  const actionResults=await executeWorkspaceActions(actions);
+  jarvisHistory.push({role:"model",text:reply||(language==="en"?"Action completed.":"নির্দেশনা সম্পন্ন হয়েছে।"),providerLabel:data.providerLabel||"",sources:Array.isArray(data.sources)?data.sources:[],actionResults});
   renderJarvisMessages();
+  updateJarvisLiveBar();
   speakJarvisText(reply);
  }catch(err){
-  jarvisHistory.push({role:"model",text:`⚠️ ${err.message}`,isError:true});
+  const errMsg=String(err?.message||"").trim()||(language==="en"?"Request failed.":"অনুরোধ সম্পন্ন হয়নি।");
+  jarvisHistory.push({role:"model",text:`⚠️ ${errMsg}`,isError:true});
   renderJarvisMessages();
  }finally{
   jarvisSending=false;
@@ -3238,8 +3688,11 @@ async function sendJarvisMessage(rawText){
 function initJarvisView(){
  if(!jarvisInitialized){
   jarvisInitialized=true;
+  loadJarvisMemory();
+  renderJarvisMemory();
   renderJarvisMessages();
  }
+ updateJarvisLiveBar();
 }
 $("jarvis-form")?.addEventListener("submit",e=>{
  e.preventDefault();
@@ -3254,6 +3707,63 @@ $("jarvis-clear-btn")?.addEventListener("click",()=>{
  jarvisHistory=[];
  window.speechSynthesis?.cancel();
  renderJarvisMessages();
+});
+$("jarvis-search-toggle")?.addEventListener("click",()=>{
+ jarvisSearchEnabled=!jarvisSearchEnabled;
+ const btn=$("jarvis-search-toggle"),span=btn?.querySelector("span");
+ btn?.classList.toggle("jarvis-toggle-active",jarvisSearchEnabled);
+ if(span){
+  span.dataset.i18n=jarvisSearchEnabled?"jarvisSearchOn":"jarvisSearchOff";
+  span.textContent=t(span.dataset.i18n);
+ }
+});
+$("jarvis-memory-toggle")?.addEventListener("click",()=>{
+ const panel=$("jarvis-memory-panel");
+ if(!panel)return;
+ if(!jarvisInitialized){loadJarvisMemory();renderJarvisMemory();jarvisInitialized=true}
+ panel.hidden=!panel.hidden;
+});
+$("jarvis-memory-form")?.addEventListener("submit",e=>{
+ e.preventDefault();
+ const note=$("jarvis-memory-text")?.value.trim();
+ const category=$("jarvis-memory-category")?.value||"notes";
+ if(!note)return;
+ jarvisMemory.unshift({category,note:note.slice(0,300)});
+ if(jarvisMemory.length>30)jarvisMemory=jarvisMemory.slice(0,30);
+ saveJarvisMemoryStore();
+ if($("jarvis-memory-text"))$("jarvis-memory-text").value="";
+ renderJarvisMemory();
+});
+$("jarvis-attach-btn")?.addEventListener("click",()=>$("jarvis-file-input")?.click());
+$("jarvis-file-remove")?.addEventListener("click",()=>{
+ jarvisAttachment=null;
+ if($("jarvis-file-input"))$("jarvis-file-input").value="";
+ updateJarvisAttachmentChip();
+});
+$("jarvis-file-input")?.addEventListener("change",async e=>{
+ const file=e.target.files?.[0];
+ if(!file)return;
+ if(file.size>6*1024*1024){
+  alert(t("jarvisFileTooLarge"));
+  e.target.value="";
+  return;
+ }
+ const ext=file.name.split(".").pop()?.toLowerCase()||"";
+ const isText=file.type.startsWith("text/")||["txt","md","csv","json","js","ts","py","html","css"].includes(ext);
+ try{
+  if(isText){
+   const textContent=await file.text();
+   jarvisAttachment={name:file.name,mimeType:file.type||"text/plain",textContent:textContent.slice(0,30000)};
+  }else{
+   const dataUrl=await convertBase64(file);
+   const comma=String(dataUrl).indexOf(",");
+   const dataBase64=comma>=0?String(dataUrl).slice(comma+1):"";
+   jarvisAttachment={name:file.name,mimeType:file.type||"application/octet-stream",dataBase64};
+  }
+  updateJarvisAttachmentChip();
+ }catch(err){
+  alert(err?.message||"Could not read file");
+ }
 });
 $("jarvis-tts-toggle")?.addEventListener("click",()=>{
  jarvisVoiceEnabled=!jarvisVoiceEnabled;
@@ -3289,291 +3799,6 @@ $("jarvis-mic-btn")?.addEventListener("click",()=>{
  };
  rec.onend=()=>{jarvisRecognition=null;micBtn?.classList.remove("jarvis-mic-active")};
  rec.onerror=()=>{jarvisRecognition=null;micBtn?.classList.remove("jarvis-mic-active")};
- rec.start();
-});
-
-// Reya AI (Aladin899644/ai)
-function loadReyaMemory(){
- try{
-  const parsed=JSON.parse(localStorage.getItem("sera-reya-memory")||"[]");
-  reyaMemory=Array.isArray(parsed)?parsed.filter(x=>x&&typeof x.note==="string"):[];
- }catch{reyaMemory=[]}
-}
-function saveReyaMemoryStore(){
- try{localStorage.setItem("sera-reya-memory",JSON.stringify(reyaMemory.slice(0,30)))}catch{}
-}
-function renderReyaMemory(){
- const countEl=$("reya-memory-count"),listEl=$("reya-memory-list");
- if(countEl)countEl.textContent=String(reyaMemory.length);
- if(!listEl)return;
- listEl.replaceChildren();
- if(!reyaMemory.length){
-  const empty=document.createElement("span");
-  empty.className="hint";
-  empty.textContent=t("reyaMemoryEmpty");
-  listEl.appendChild(empty);
-  return;
- }
- reyaMemory.forEach((item,idx)=>{
-  const chip=document.createElement("div");
-  chip.className="reya-memory-item";
-  const cat=document.createElement("span");
-  cat.className="reya-memory-cat";
-  cat.textContent=item.category||"notes";
-  const txt=document.createElement("span");
-  txt.textContent=item.note;
-  const del=document.createElement("button");
-  del.type="button";
-  del.className="jarvis-copy-btn";
-  del.textContent="✕";
-  del.onclick=()=>{
-   reyaMemory.splice(idx,1);
-   saveReyaMemoryStore();
-   renderReyaMemory();
-  };
-  chip.append(cat,txt,del);
-  listEl.appendChild(chip);
- });
-}
-function updateReyaAttachmentChip(){
- const chip=$("reya-file-chip"),nameEl=$("reya-file-name");
- if(!chip||!nameEl)return;
- if(!reyaAttachment){chip.hidden=true;nameEl.textContent="";return}
- chip.hidden=false;
- nameEl.textContent=reyaAttachment.name;
-}
-function renderReyaMessages(){
- const box=$("reya-messages");
- if(!box)return;
- box.replaceChildren();
- if(!reyaHistory.length){
-  const welcome=document.createElement("article");
-  welcome.className="jarvis-msg jarvis-msg-bot";
-  const meta=document.createElement("div");
-  meta.className="jarvis-msg-meta";
-  meta.textContent="REYA";
-  const body=document.createElement("div");
-  body.textContent=t("reyaWelcome");
-  welcome.append(meta,body);
-  box.appendChild(welcome);
-  return;
- }
- reyaHistory.forEach(msg=>{
-  const item=document.createElement("article");
-  item.className=`jarvis-msg ${msg.role==="user"?"jarvis-msg-user":"jarvis-msg-bot"}`;
-  const meta=document.createElement("div");
-  meta.className="jarvis-msg-meta";
-  const who=document.createElement("span");
-  who.textContent=msg.role==="user"?t("jarvisYou"):"REYA";
-  meta.appendChild(who);
-  if(msg.role==="model"&&msg.text){
-   const copyBtn=document.createElement("button");
-   copyBtn.type="button";
-   copyBtn.className="jarvis-copy-btn";
-   copyBtn.textContent=t("jarvisCopy");
-   copyBtn.onclick=async()=>{
-    await navigator.clipboard?.writeText(msg.text).catch(()=>{});
-    copyBtn.textContent=t("jarvisCopied");
-    setTimeout(()=>{copyBtn.textContent=t("jarvisCopy")},1400);
-   };
-   meta.appendChild(copyBtn);
-  }
-  const body=document.createElement("div");
-  body.textContent=msg.attachmentName?`📎 ${msg.attachmentName}\n${msg.text}`:msg.text;
-  item.append(meta,body);
-  if(Array.isArray(msg.sources)&&msg.sources.length){
-   const srcWrap=document.createElement("div");
-   srcWrap.className="reya-sources";
-   msg.sources.slice(0,6).forEach(s=>{
-    if(!s||typeof s.url!=="string"||!/^https?:\/\//i.test(s.url))return;
-    const link=document.createElement("a");
-    link.className="reya-source-link";
-    link.href=s.url;
-    link.target="_blank";
-    link.rel="noopener noreferrer";
-    link.textContent=s.title||s.url;
-    srcWrap.appendChild(link);
-   });
-   if(srcWrap.childNodes.length)item.appendChild(srcWrap);
-  }
-  appendActionResultsBox(item,msg.actionResults);
-  box.appendChild(item);
- });
- box.scrollTop=box.scrollHeight;
-}
-function speakReyaText(text){
- if(!reyaVoiceEnabled||!window.speechSynthesis||!text)return;
- try{
-  window.speechSynthesis.cancel();
-  const utter=new SpeechSynthesisUtterance(text.slice(0,800));
-  utter.lang=language==="en"?"en-US":"bn-BD";
-  window.speechSynthesis.speak(utter);
- }catch{}
-}
-async function sendReyaMessage(rawText){
- const message=String(rawText||"").trim();
- const attachment=reyaAttachment;
- if((!message&&!attachment)||reyaSending)return;
- reyaSending=true;
- const input=$("reya-input"),sendBtn=$("reya-send-btn"),box=$("reya-messages");
- const priorHistory=reyaHistory.filter(item=>!item.isError).slice(-12).map(({role,text})=>({role,text}));
- reyaHistory.push({role:"user",text:message||"(File attached)",attachmentName:attachment?.name||""});
- renderReyaMessages();
- if(input)input.value="";
- reyaAttachment=null;
- if($("reya-file-input"))$("reya-file-input").value="";
- updateReyaAttachmentChip();
- if(sendBtn)sendBtn.disabled=true;
-
- const typing=document.createElement("article");
- typing.className="jarvis-msg jarvis-msg-bot";
- typing.textContent=t("reyaThinking");
- box?.appendChild(typing);
- if(box)box.scrollTop=box.scrollHeight;
-
- try{
-  const res=await fetch("/api/ai-agent/reya",{
-   method:"POST",
-   headers:{"content-type":"application/json"},
-   body:JSON.stringify({
-    message,
-    history:priorHistory,
-    memory:reyaMemory,
-    language,
-    useSearch:reyaSearchEnabled,
-    attachment,
-    context:buildJarvisContext()
-   })
-  });
-  const data=await res.json().catch(()=>({}));
-  if(!res.ok)throw new Error(data.error||"Reya AI error");
-  const reply=data.reply||"";
-  const actionResults=await executeWorkspaceActions(data.actions);
-  reyaHistory.push({role:"model",text:reply,sources:Array.isArray(data.sources)?data.sources:[],actionResults});
-  renderReyaMessages();
-  speakReyaText(reply);
- }catch(err){
-  reyaHistory.push({role:"model",text:`⚠️ ${err.message}`,isError:true});
-  renderReyaMessages();
- }finally{
-  reyaSending=false;
-  if(sendBtn)sendBtn.disabled=false;
-  input?.focus();
- }
-}
-function initReyaView(){
- if(!reyaInitialized){
-  reyaInitialized=true;
-  loadReyaMemory();
-  renderReyaMemory();
-  renderReyaMessages();
- }
-}
-$("reya-form")?.addEventListener("submit",e=>{
- e.preventDefault();
- sendReyaMessage($("reya-input")?.value);
-});
-$("reya-quick-prompts")?.addEventListener("click",e=>{
- const btn=e.target.closest("[data-prompt-key]");
- if(!btn)return;
- sendReyaMessage(t(btn.dataset.promptKey));
-});
-$("reya-clear-btn")?.addEventListener("click",()=>{
- reyaHistory=[];
- window.speechSynthesis?.cancel();
- renderReyaMessages();
-});
-$("reya-search-toggle")?.addEventListener("click",()=>{
- reyaSearchEnabled=!reyaSearchEnabled;
- const btn=$("reya-search-toggle"),span=btn?.querySelector("span");
- btn?.classList.toggle("reya-toggle-active",reyaSearchEnabled);
- if(span){
-  span.dataset.i18n=reyaSearchEnabled?"reyaSearchOn":"reyaSearchOff";
-  span.textContent=t(span.dataset.i18n);
- }
-});
-$("reya-memory-toggle")?.addEventListener("click",()=>{
- const panel=$("reya-memory-panel");
- if(!panel)return;
- if(!reyaInitialized){loadReyaMemory();renderReyaMemory();reyaInitialized=true}
- panel.hidden=!panel.hidden;
-});
-$("reya-memory-form")?.addEventListener("submit",e=>{
- e.preventDefault();
- const note=$("reya-memory-text")?.value.trim();
- const category=$("reya-memory-category")?.value||"notes";
- if(!note)return;
- reyaMemory.unshift({category,note:note.slice(0,300)});
- if(reyaMemory.length>30)reyaMemory=reyaMemory.slice(0,30);
- saveReyaMemoryStore();
- if($("reya-memory-text"))$("reya-memory-text").value="";
- renderReyaMemory();
-});
-$("reya-attach-btn")?.addEventListener("click",()=>$("reya-file-input")?.click());
-$("reya-file-remove")?.addEventListener("click",()=>{
- reyaAttachment=null;
- if($("reya-file-input"))$("reya-file-input").value="";
- updateReyaAttachmentChip();
-});
-$("reya-file-input")?.addEventListener("change",async e=>{
- const file=e.target.files?.[0];
- if(!file)return;
- if(file.size>6*1024*1024){
-  alert(t("reyaFileTooLarge"));
-  e.target.value="";
-  return;
- }
- const ext=file.name.split(".").pop()?.toLowerCase()||"";
- const isText=file.type.startsWith("text/")||["txt","md","csv","json","js","ts","py","html","css"].includes(ext);
- try{
-  if(isText){
-   const textContent=await file.text();
-   reyaAttachment={name:file.name,mimeType:file.type||"text/plain",textContent:textContent.slice(0,30000)};
-  }else{
-   const dataUrl=await convertBase64(file);
-   const comma=String(dataUrl).indexOf(",");
-   const dataBase64=comma>=0?String(dataUrl).slice(comma+1):"";
-   reyaAttachment={name:file.name,mimeType:file.type||"application/octet-stream",dataBase64};
-  }
-  updateReyaAttachmentChip();
- }catch(err){
-  alert(err?.message||"Could not read file");
- }
-});
-$("reya-tts-toggle")?.addEventListener("click",()=>{
- reyaVoiceEnabled=!reyaVoiceEnabled;
- const span=$("reya-tts-toggle")?.querySelector("span");
- if(span){
-  span.dataset.i18n=reyaVoiceEnabled?"jarvisVoiceOn":"jarvisVoiceOff";
-  span.textContent=t(span.dataset.i18n);
- }
- if(!reyaVoiceEnabled)window.speechSynthesis?.cancel();
-});
-$("reya-mic-btn")?.addEventListener("click",()=>{
- const SpeechRecognition=window.SpeechRecognition||window.webkitSpeechRecognition;
- if(!SpeechRecognition){alert(t("jarvisVoiceUnsupported"));return}
- const micBtn=$("reya-mic-btn");
- if(reyaRecognition){
-  reyaRecognition.stop();
-  reyaRecognition=null;
-  micBtn?.classList.remove("jarvis-mic-active");
-  return;
- }
- const rec=new SpeechRecognition();
- rec.lang=language==="en"?"en-US":"bn-BD";
- rec.interimResults=false;
- rec.maxAlternatives=1;
- reyaRecognition=rec;
- micBtn?.classList.add("jarvis-mic-active");
- rec.onresult=event=>{
-  const transcript=event.results?.[0]?.[0]?.transcript;
-  if(transcript&&$("reya-input")){
-   $("reya-input").value=transcript;
-   sendReyaMessage(transcript);
-  }
- };
- rec.onend=()=>{reyaRecognition=null;micBtn?.classList.remove("jarvis-mic-active")};
- rec.onerror=()=>{reyaRecognition=null;micBtn?.classList.remove("jarvis-mic-active")};
  rec.start();
 });
 
@@ -3673,6 +3898,13 @@ function renderAdminOverview(data){
  if($("admin-enable-online"))$("admin-enable-online").checked=st.enableOnlineCatalog!==false;
  if($("admin-support-phone"))$("admin-support-phone").value=st.supportPhone||"";
  if($("admin-support-email"))$("admin-support-email").value=st.supportEmail||"";
+ if($("admin-sub-enabled"))$("admin-sub-enabled").checked=st.subscriptionEnabled!==false;
+ if($("admin-sub-trial-days"))$("admin-sub-trial-days").value=String(st.subscriptionTrialDays||7);
+ if($("admin-sub-price"))$("admin-sub-price").value=String(st.subscriptionWeeklyPrice||200);
+ if($("admin-sub-bkash"))$("admin-sub-bkash").value=st.subscriptionBkashNumber||"";
+ if($("admin-sub-bkash-type"))$("admin-sub-bkash-type").value=["Personal","Merchant","Agent"].includes(st.subscriptionBkashType)?st.subscriptionBkashType:"Personal";
+ if($("admin-sub-nagad"))$("admin-sub-nagad").value=st.subscriptionNagadNumber||"";
+ if($("admin-sub-nagad-type"))$("admin-sub-nagad-type").value=["Personal","Merchant","Agent"].includes(st.subscriptionNagadType)?st.subscriptionNagadType:"Personal";
  if($("admin-passcode-change-wrap"))$("admin-passcode-change-wrap").hidden=Boolean(sys.envPasscodeConfigured);
 
  renderAdminBusinessStats();
@@ -3708,6 +3940,8 @@ function renderAdminOverview(data){
    ?`<table class="data-table"><thead><tr><th>${t("date")}</th><th>${t("adminActionCol")}</th><th>${t("name")}</th><th>${t("adminDetailsCol")}</th></tr></thead><tbody>${logs.map(l=>`<tr><td>${formatDate(l.createdAt)}</td><td>${escapeHtml(l.action)}</td><td>${escapeHtml(l.actor)}</td><td>${escapeHtml(l.details||"")}</td></tr>`).join("")}</tbody></table>`
    :`<p class="center">${t("adminNoLogs")}</p>`;
  }
+
+ renderAdminSubscriptions(data.subscriptions||{});
 }
 async function loadAdminPanel(){
  if(!$("page-admin"))return;
@@ -3824,7 +4058,14 @@ $("admin-site-form")?.addEventListener("submit",async e=>{
    enableAiAgents:Boolean($("admin-enable-ai")?.checked),
    enableOnlineCatalog:Boolean($("admin-enable-online")?.checked),
    supportPhone:$("admin-support-phone")?.value||"",
-   supportEmail:$("admin-support-email")?.value||""
+   supportEmail:$("admin-support-email")?.value||"",
+   subscriptionEnabled:Boolean($("admin-sub-enabled")?.checked),
+   subscriptionTrialDays:Math.max(1,Math.min(30,Number($("admin-sub-trial-days")?.value)||7)),
+   subscriptionWeeklyPrice:Math.max(1,Math.min(50000,Number($("admin-sub-price")?.value)||200)),
+   subscriptionBkashNumber:$("admin-sub-bkash")?.value||"",
+   subscriptionBkashType:$("admin-sub-bkash-type")?.value||"Personal",
+   subscriptionNagadNumber:$("admin-sub-nagad")?.value||"",
+   subscriptionNagadType:$("admin-sub-nagad-type")?.value||"Personal"
   };
   const data=await adminApi("settings",{method:"PUT",headers:{"content-type":"application/json"},body:JSON.stringify(payload)});
   if(data.settings){
@@ -3834,6 +4075,7 @@ $("admin-site-form")?.addEventListener("submit",async e=>{
   if(statusEl)statusEl.textContent=t("adminSettingsSaved");
   const overview=await adminApi("overview");
   renderAdminOverview(overview);
+  await loadSubscriptionStatus();
  }catch(err){
   if(statusEl)statusEl.textContent=err.message;
   if(err.status===403){adminSessionToken="";loadAdminPanel()}
@@ -3912,7 +4154,7 @@ document.addEventListener("click",async e=>{
  const fileBtn=e.target.closest(".admin-del-file-btn");
  if(fileBtn){
   const fileId=fileBtn.dataset.fileId;
-  if(!fileId||!confirm(t("adminDeleteFileConfirm")))return;
+  if(!fileId||!(await showConfirmDialog(t("adminDeleteFileConfirm"),{danger:true})))return;
   try{
    await adminApi("cloud/files/"+encodeURIComponent(fileId),{method:"DELETE"});
    const overview=await adminApi("overview");
@@ -3923,12 +4165,324 @@ document.addEventListener("click",async e=>{
  const shareBtn=e.target.closest(".admin-revoke-share-btn");
  if(shareBtn){
   const token=shareBtn.dataset.shareToken;
-  if(!token||!confirm(t("adminRevokeShareConfirm")))return;
+  if(!token||!(await showConfirmDialog(t("adminRevokeShareConfirm"),{danger:true})))return;
   try{
    await adminApi("cloud/shares/"+encodeURIComponent(token),{method:"DELETE"});
    const overview=await adminApi("overview");
    renderAdminOverview(overview);
   }catch(err){alert(err.message)}
+  return;
+ }
+ const grantBtn=e.target.closest(".admin-sub-grant-btn");
+ if(grantBtn){
+  const uid=grantBtn.dataset.uid;
+  if(!uid)return;
+  try{
+   await adminApi("subscription/grant",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({uid,days:7})});
+   showToast(t("subGrantDone"),"success",2600);
+   const overview=await adminApi("overview");
+   renderAdminOverview(overview);
+   loadSubscriptionStatus();
+  }catch(err){alert(err.message)}
+  return;
+ }
+ const revokeSubBtn=e.target.closest(".admin-sub-revoke-btn");
+ if(revokeSubBtn){
+  const paymentId=revokeSubBtn.dataset.paymentId;
+  if(!paymentId||!(await showConfirmDialog(t("subRevokeConfirm"),{danger:true})))return;
+  try{
+   await adminApi("subscription/revoke",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({paymentId})});
+   showToast(t("subRevokedDone"),"success",2600);
+   const overview=await adminApi("overview");
+   renderAdminOverview(overview);
+   loadSubscriptionStatus();
+  }catch(err){alert(err.message)}
  }
 });
+
+// Subscription & bKash/Nagad Weekly Auto-Activation System
+
+async function subAuthHeaders(extra={}){
+ const headers={"x-requested-with":"fetch",...extra};
+ if(adminSessionToken)headers["x-admin-token"]=adminSessionToken;
+ if(currentUser&&typeof currentUser.getIdToken==="function"){
+  try{headers.authorization="Bearer "+await currentUser.getIdToken()}catch{}
+ }else if(workspaceSessionToken){
+  headers.authorization="Bearer "+workspaceSessionToken;
+ }
+ return headers;
+}
+
+function subFormatDate(ts){
+ if(!ts)return"-";
+ try{
+  return new Date(ts).toLocaleDateString(language==="en"?"en-GB":"bn-BD",{day:"numeric",month:"short",year:"numeric"});
+ }catch{return"-"}
+}
+
+function subStatusHeadline(){
+ const s=subscriptionState,p=s.plan||{trialDays:7,weeklyPrice:200};
+ if(s.state==="admin")return t("subStatusAdmin");
+ if(s.state==="free")return t("subStatusFree");
+ if(s.state==="paid")return t("subStatusPaid").replace("{days}",String(s.daysLeft||1)).replace("{date}",subFormatDate(s.paidUntil));
+ if(s.state==="trial")return t("subStatusTrial").replace("{days}",String(s.daysLeft||1)).replace("{date}",subFormatDate(s.trialEndsAt));
+ if(s.state==="expired")return t("subStatusExpired").replace("{price}",String(p.weeklyPrice||200));
+ return t("subStatusGuest").replace("{trialDays}",String(p.trialDays||7)).replace("{price}",String(p.weeklyPrice||200));
+}
+
+function renderSubReceiverBox(){
+ const labelEl=$("sub-receiver-label"),copyBtn=$("sub-copy-receiver-btn");
+ if(!labelEl)return;
+ const p=subscriptionState.plan||{};
+ const isNagad=selectedSubMethod==="nagad";
+ const num=isNagad?(p.nagadNumber||""):(p.bkashNumber||"");
+ const type=isNagad?(p.nagadType||"Personal"):(p.bkashType||"Personal");
+ const methodLabel=isNagad?"Nagad":"bKash";
+ if(num){
+  labelEl.textContent=`${t("subReceiverPrefix").replace("{method}",methodLabel).replace("{type}",type)} ${num}`;
+  if(copyBtn){
+   copyBtn.hidden=false;
+   copyBtn.dataset.copyNumber=num;
+  }
+ }else{
+  labelEl.textContent=t("subReceiverMissing").replace("{method}",methodLabel);
+  if(copyBtn){
+   copyBtn.hidden=true;
+   copyBtn.dataset.copyNumber="";
+  }
+ }
+}
+
+function renderSubHistory(){
+ const wrap=$("sub-history-wrap"),list=$("sub-history-list");
+ if(!wrap||!list)return;
+ const payments=Array.isArray(subscriptionState.payments)?subscriptionState.payments:[];
+ if(!payments.length){
+  wrap.hidden=true;
+  list.replaceChildren();
+  return;
+ }
+ wrap.hidden=false;
+ list.replaceChildren();
+ payments.forEach(p=>{
+  const row=document.createElement("div");
+  row.className="sub-history-row";
+  const left=document.createElement("div");
+  const title=document.createElement("strong");
+  title.textContent=`${String(p.method||"").toUpperCase()} · ৳${p.amount||0} (${p.weeks||1}w)`;
+  const meta=document.createElement("div");
+  meta.className="hint";
+  meta.style.margin="2px 0 0";
+  meta.textContent=`${p.trxId||""} · ${p.senderPhone||""} · ${subFormatDate(p.createdAt)}`;
+  left.append(title,meta);
+  const badge=document.createElement("span");
+  badge.className=`agent-tx-type-badge ${p.status==="revoked"?"is-cashout":"is-cashin"}`;
+  badge.textContent=p.status==="revoked"?t("subBadgeRevoked"):t("subBadgePaid");
+  row.append(left,badge);
+  list.appendChild(row);
+ });
+}
+
+function renderSubscriptionUi(){
+ const pill=$("sub-status-pill"),pillText=$("sub-status-pill-text");
+ const s=subscriptionState,p=s.plan||{trialDays:7,weeklyPrice:200};
+ if(pill&&pillText){
+  pill.hidden=false;
+  pill.classList.remove("is-paid","is-expired");
+  if(s.state==="admin"){
+   pillText.textContent=t("subPillAdmin");
+   pill.classList.add("is-paid");
+  }else if(s.state==="free"){
+   pillText.textContent=t("subPillFree");
+   pill.classList.add("is-paid");
+  }else if(s.state==="paid"){
+   pillText.textContent=t("subPillPaid").replace("{days}",String(s.daysLeft||1));
+   pill.classList.add("is-paid");
+  }else if(s.state==="trial"){
+   pillText.textContent=t("subPillTrial").replace("{days}",String(s.daysLeft||1));
+  }else if(s.state==="expired"){
+   pillText.textContent=t("subPillExpired");
+   pill.classList.add("is-expired");
+  }else{
+   pillText.textContent=t("subPillGuest");
+  }
+ }
+
+ const weeksSel=$("sub-weeks-select");
+ if(weeksSel){
+  const price=Number(p.weeklyPrice)||200;
+  const curVal=weeksSel.value||"1";
+  weeksSel.replaceChildren();
+  [1,2,4].forEach(w=>{
+   const opt=document.createElement("option");
+   opt.value=String(w);
+   opt.textContent=t("subWeekOption")
+    .replace("{weeks}",String(w))
+    .replace("{days}",String(w*7))
+    .replace("{amount}",String(w*price));
+   weeksSel.appendChild(opt);
+  });
+  if(["1","2","4"].includes(curVal))weeksSel.value=curVal;
+ }
+
+ const statusEl=$("sub-modal-status-text");
+ if(statusEl)statusEl.textContent=subStatusHeadline();
+ const closeBtn=$("sub-modal-close");
+ if(closeBtn)closeBtn.hidden=Boolean(s.locked);
+ const lockedActions=$("sub-locked-actions");
+ if(lockedActions)lockedActions.hidden=!s.locked;
+
+ renderSubReceiverBox();
+ renderSubHistory();
+}
+
+function selectSubMethod(method){
+ selectedSubMethod=method==="nagad"?"nagad":"bkash";
+ $("sub-method-bkash")?.classList.toggle("active",selectedSubMethod==="bkash");
+ $("sub-method-nagad")?.classList.toggle("active",selectedSubMethod==="nagad");
+ renderSubReceiverBox();
+}
+
+function openSubPayModal(forceLock=false){
+ const m=$("sub-pay-modal");
+ if(!m)return;
+ const errEl=$("sub-pay-error");
+ if(errEl&&!forceLock){errEl.hidden=true;errEl.textContent=""}
+ renderSubscriptionUi();
+ m.style.display="flex";
+}
+
+function closeSubPayModal(){
+ if(subscriptionState.locked)return;
+ const m=$("sub-pay-modal");
+ if(m)m.style.display="none";
+}
+
+function applySubscriptionState(sub,openModalIfLocked=false){
+ if(!sub||typeof sub!=="object")return;
+ subscriptionState=sub;
+ renderSubscriptionUi();
+ const onAdminPage=$("page-admin")?.classList.contains("active");
+ if(subscriptionState.locked&&currentUser){
+  if(!onAdminPage&&(openModalIfLocked||$("sub-pay-modal")?.style.display==="flex")){
+   openSubPayModal(true);
+  }
+ }else if(!subscriptionState.locked&&openModalIfLocked===false){
+  closeSubPayModal();
+ }
+}
+
+async function loadSubscriptionStatus(){
+ try{
+  const res=await fetch("/api/subscription/status",{headers:await subAuthHeaders()});
+  const data=await res.json().catch(()=>null);
+  if(res.ok&&data&&data.subscription){
+   applySubscriptionState(data.subscription,Boolean(currentUser&&data.subscription.locked));
+  }
+ }catch{}
+}
+
+function renderAdminSubscriptions(sub){
+ const now=Date.now();
+ if($("admin-sub-revenue"))$("admin-sub-revenue").textContent="৳"+(sub.totalRevenue||0);
+ if($("admin-sub-paid"))$("admin-sub-paid").textContent=String(sub.activePaidCount||0);
+ if($("admin-sub-trial"))$("admin-sub-trial").textContent=String(sub.activeTrialCount||0);
+ if($("admin-sub-expired"))$("admin-sub-expired").textContent=String(sub.expiredCount||0);
+
+ const payEl=$("admin-sub-payments-list");
+ if(payEl){
+  const payments=Array.isArray(sub.payments)?sub.payments:[];
+  payEl.innerHTML=payments.length
+   ?`<table class="data-table"><thead><tr><th>${t("date")}</th><th>${t("subColUser")}</th><th>${t("subColMethod")}</th><th>${t("subColPhone")}</th><th>TrxID</th><th>${t("subColAmount")}</th><th>${t("subColStatus")}</th><th>${t("adminActionCol")}</th></tr></thead><tbody>${payments.map(p=>{
+    const isRevoked=p.status==="revoked";
+    const actionBtn=isRevoked?"-":`<button type="button" class="small-btn danger admin-sub-revoke-btn" data-payment-id="${escapeHtml(p.id)}">${escapeHtml(t("subRevokeBtn"))}</button>`;
+    return `<tr><td>${formatDate(p.createdAt)}</td><td>${escapeHtml(p.name||p.email||p.uid)}</td><td>${escapeHtml(String(p.method||"").toUpperCase())}</td><td>${escapeHtml(p.senderPhone||"")}</td><td><code>${escapeHtml(p.trxId||"")}</code></td><td>৳${Number(p.amount)||0} (${Number(p.weeks)||1}w)</td><td>${escapeHtml(isRevoked?t("subBadgeRevoked"):t("subBadgePaid"))}</td><td>${actionBtn}</td></tr>`;
+   }).join("")}</tbody></table>`
+   :`<p class="center">${t("noTransactions")}</p>`;
+ }
+
+ const accEl=$("admin-sub-accounts-list");
+ if(accEl){
+  const accounts=Array.isArray(sub.accounts)?sub.accounts:[];
+  accEl.innerHTML=accounts.length
+   ?`<table class="data-table"><thead><tr><th>${t("subColUser")}</th><th>${t("subColStatus")}</th><th>${t("subColExpires")}</th><th>${t("adminActionCol")}</th></tr></thead><tbody>${accounts.map(a=>{
+    const paidUntil=Number(a.paidUntil)||0,trialEndsAt=Number(a.trialEndsAt)||0;
+    const isPaid=paidUntil>now,isTrial=!isPaid&&trialEndsAt>now;
+    const badge=isPaid?t("subBadgePaid"):isTrial?t("subBadgeTrial"):t("subBadgeExpired");
+    const expires=Math.max(paidUntil,trialEndsAt);
+    return `<tr><td>${escapeHtml(a.name||a.email||a.uid)}</td><td>${escapeHtml(badge)}</td><td>${formatDate(expires)}</td><td><button type="button" class="small-btn success admin-sub-grant-btn" data-uid="${escapeHtml(a.uid)}">${escapeHtml(t("subGrantBtn"))}</button></td></tr>`;
+   }).join("")}</tbody></table>`
+   :`<p class="center">${t("noRecords")}</p>`;
+ }
+}
+
+$("sub-status-pill")?.addEventListener("click",()=>openSubPayModal(false));
+$("sub-modal-close")?.addEventListener("click",closeSubPayModal);
+$("sub-pay-modal")?.addEventListener("click",e=>{if(e.target===$("sub-pay-modal")&&!subscriptionState.locked)closeSubPayModal()});
+$("sub-method-bkash")?.addEventListener("click",()=>selectSubMethod("bkash"));
+$("sub-method-nagad")?.addEventListener("click",()=>selectSubMethod("nagad"));
+$("sub-copy-receiver-btn")?.addEventListener("click",async e=>{
+ const num=e.currentTarget?.dataset?.copyNumber;
+ if(!num)return;
+ try{
+  await navigator.clipboard.writeText(num);
+  showToast(`${t("subCopied")}: ${num}`,"success",2400);
+ }catch{
+  showToast(num,"info",2600);
+ }
+});
+$("sub-switch-account-btn")?.addEventListener("click",()=>{
+ subscriptionState.locked=false;
+ closeSubPayModal();
+ logoutBtn?.click();
+});
+$("sub-open-admin-btn")?.addEventListener("click",()=>{
+ const m=$("sub-pay-modal");
+ if(m)m.style.display="none";
+ showPage("admin");
+});
+$("sub-pay-form")?.addEventListener("submit",async e=>{
+ e.preventDefault();
+ const errEl=$("sub-pay-error");
+ if(errEl){errEl.hidden=true;errEl.textContent=""}
+ if(!currentUser){
+  showToast(t("loginRequired"),"warning");
+  closeSubPayModal();
+  openAuthModal("login");
+  return;
+ }
+ const weeks=Math.max(1,Number($("sub-weeks-select")?.value)||1);
+ const price=Number(subscriptionState.plan?.weeklyPrice)||200;
+ const amount=weeks*price;
+ const senderPhone=$("sub-sender-phone")?.value?.trim()||"";
+ const trxId=$("sub-trx-id")?.value?.trim()||"";
+ const btn=$("sub-pay-submit");
+ if(btn)btn.disabled=true;
+ try{
+  const res=await fetch("/api/subscription/pay",{
+   method:"POST",
+   headers:await subAuthHeaders({"content-type":"application/json"}),
+   body:JSON.stringify({method:selectedSubMethod,senderPhone,trxId,amount})
+  });
+  const data=await res.json().catch(()=>({}));
+  if(!res.ok)throw new Error(data.error||"Payment verification failed");
+  if($("sub-trx-id"))$("sub-trx-id").value="";
+  if(data.subscription){
+   applySubscriptionState(data.subscription,false);
+  }
+  closeSubPayModal();
+  showToast(t("subPaySuccess"),"success",4500);
+  loadUserData();
+  loadAllModules();
+  if($("page-cloud")?.classList.contains("active"))loadCloudStorage();
+  if($("page-admin")?.classList.contains("active"))loadAdminPanel();
+ }catch(err){
+  if(errEl){errEl.hidden=false;errEl.textContent=err.message}
+ }finally{
+  if(btn)btn.disabled=false;
+ }
+});
+
 loadPublicSiteConfig();
+loadSubscriptionStatus();
+initFirebaseSdk();

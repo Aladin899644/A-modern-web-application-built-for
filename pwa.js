@@ -35,7 +35,13 @@ installButton.addEventListener("click", async () => {
       : (language === "en"
         ? "Open your browser menu and choose Install app or Add to Home Screen."
         : "ব্রাউজারের মেনু খুলে Install app অথবা Add to Home Screen নির্বাচন করুন।");
-    alert(instructions);
+    if (typeof window.showAppToast === "function") {
+      window.showAppToast(instructions, "info", 5500);
+    } else if (offlineBanner) {
+      offlineBanner.textContent = instructions;
+      offlineBanner.hidden = false;
+      setTimeout(updateConnectionStatus, 5500);
+    }
     return;
   }
 

@@ -22,6 +22,7 @@ const STORAGE_DIR = path.join(__dirname, ".cloud-storage");
 const BLOBS_DIR = path.join(STORAGE_DIR, "blobs");
 const META_PATH = path.join(STORAGE_DIR, "metadata.json");
 const ADMIN_STORE_PATH = path.join(STORAGE_DIR, "admin-store.json");
+const SUBSCRIPTION_STORE_PATH = path.join(STORAGE_DIR, "subscription-store.json");
 const WORKSPACE_USERS_PATH = path.join(STORAGE_DIR, "workspace-users.json");
 const WORKSPACE_SESSIONS_PATH = path.join(STORAGE_DIR, "workspace-sessions.json");
 const WORKSPACE_DB_PATH = path.join(STORAGE_DIR, "workspace-db.json");
@@ -97,7 +98,14 @@ const DEFAULT_ADMIN_SETTINGS = {
   enableAiAgents: true,
   enableOnlineCatalog: true,
   supportPhone: "",
-  supportEmail: ""
+  supportEmail: "",
+  subscriptionEnabled: true,
+  subscriptionTrialDays: 7,
+  subscriptionWeeklyPrice: 200,
+  subscriptionBkashNumber: "",
+  subscriptionBkashType: "Personal",
+  subscriptionNagadNumber: "",
+  subscriptionNagadType: "Personal"
 };
 
 let adminStore = {
@@ -213,6 +221,155 @@ function saveWorkspaceDb() {
 }
 
 loadWorkspaceStores();
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+let subscriptionStore = {
+  accounts: Object.create(null),
+  payments: [],
+  usedTrxIds: []
+};
+
+function loadSubscriptionStore() {
+  if (!fs.existsSync(SUBSCRIPTION_STORE_PATH)) return;
+  try {
+    const raw = JSON.parse(fs.readFileSync(SUBSCRIPTION_STORE_PATH, "utf8"));
+    subscriptionStore = {
+      accounts: raw && raw.accounts && typeof raw.accounts === "object" ? { ...raw.accounts } : Object.create(null),
+      payments: Array.isArray(raw?.payments) ? raw.payments : [],
+      usedTrxIds: Array.isArray(raw?.usedTrxIds) ? raw.usedTrxIds.map((x) => String(x).toUpperCase()) : []
+    };
+  } catch (err) {
+    console.warn("Could not load subscription store:", err.message);
+  }
+}
+
+function saveSubscriptionStore() {
+  atomicWriteJson(SUBSCRIPTION_STORE_PATH, subscriptionStore);
+}
+
+loadSubscriptionStore();
+
+function getSubscriptionPlanConfig() {
+  const trialDays = Math.max(1, Math.min(30, Number(adminStore.settings.subscriptionTrialDays) || 7));
+  const weeklyPrice = Math.max(1, Math.min(50000, Number(adminStore.settings.subscriptionWeeklyPrice) || 200));
+  return {
+    enabled: adminStore.settings.subscriptionEnabled !== false,
+    trialDays,
+    weeklyPrice,
+    bkashNumber: String(adminStore.settings.subscriptionBkashNumber || "").trim(),
+    bkashType: ["Personal", "Merchant", "Agent"].includes(adminStore.settings.subscriptionBkashType)
+      ? adminStore.settings.subscriptionBkashType
+      : "Personal",
+    nagadNumber: String(adminStore.settings.subscriptionNagadNumber || "").trim(),
+    nagadType: ["Personal", "Merchant", "Agent"].includes(adminStore.settings.subscriptionNagadType)
+      ? adminStore.settings.subscriptionNagadType
+      : "Personal"
+  };
+}
+
+function getOrCreateUserSubscription(user, adminSessionActive = false) {
+  const plan = getSubscriptionPlanConfig();
+  const now = Date.now();
+  if (adminSessionActive || (user && isAdmin(user))) {
+    return {
+      state: "admin",
+      active: true,
+      locked: false,
+      isAdmin: true,
+      trialStartedAt: 0,
+      trialEndsAt: 0,
+      paidUntil: 0,
+      activeUntil: 0,
+      daysLeft: 9999,
+      hoursLeft: 9999,
+      plan,
+      payments: []
+    };
+  }
+  if (!user || !user.uid || user.uid === "local-workspace") {
+    return {
+      state: "guest",
+      active: true,
+      locked: false,
+      isAdmin: false,
+      trialStartedAt: 0,
+      trialEndsAt: 0,
+      paidUntil: 0,
+      activeUntil: 0,
+      daysLeft: plan.trialDays,
+      hoursLeft: plan.trialDays * 24,
+      plan,
+      payments: []
+    };
+  }
+
+  let acct = subscriptionStore.accounts[user.uid];
+  let dirty = false;
+  if (!acct) {
+    acct = {
+      uid: user.uid,
+      email: String(user.email || ""),
+      name: String(user.name || ""),
+      trialStartedAt: now,
+      trialEndsAt: now + plan.trialDays * DAY_MS,
+      paidUntil: 0,
+      lastPaymentAt: 0,
+      updatedAt: now
+    };
+    subscriptionStore.accounts[user.uid] = acct;
+    dirty = true;
+  } else {
+    if (user.email && acct.email !== user.email) {
+      acct.email = String(user.email);
+      dirty = true;
+    }
+    if (user.name && acct.name !== user.name) {
+      acct.name = String(user.name);
+      dirty = true;
+    }
+  }
+  if (dirty) saveSubscriptionStore();
+
+  const trialEndsAt = Number(acct.trialEndsAt) || 0;
+  const paidUntil = Number(acct.paidUntil) || 0;
+  const activeUntil = Math.max(trialEndsAt, paidUntil);
+  const inPaid = paidUntil > now;
+  const inTrial = !inPaid && trialEndsAt > now;
+  const active = !plan.enabled || activeUntil > now;
+  const locked = !active;
+  const remainingMs = Math.max(0, activeUntil - now);
+  const daysLeft = Math.ceil(remainingMs / DAY_MS);
+  const hoursLeft = Math.ceil(remainingMs / (60 * 60 * 1000));
+  const payments = subscriptionStore.payments
+    .filter((p) => p.uid === user.uid)
+    .slice(0, 15);
+
+  return {
+    state: !plan.enabled ? "free" : inPaid ? "paid" : inTrial ? "trial" : "expired",
+    active,
+    locked,
+    isAdmin: false,
+    trialStartedAt: Number(acct.trialStartedAt) || now,
+    trialEndsAt,
+    paidUntil,
+    activeUntil,
+    daysLeft,
+    hoursLeft,
+    plan,
+    payments
+  };
+}
+
+async function checkUserSubscriptionGate(req) {
+  const adminActor = await resolveAdminActor(req);
+  if (adminActor) return { ok: true, sub: getOrCreateUserSubscription(null, true) };
+  const user = await userFromRequest(req);
+  if (!user || user.uid === "local-workspace") {
+    return { ok: true, user, sub: getOrCreateUserSubscription(user, false) };
+  }
+  const sub = getOrCreateUserSubscription(user, false);
+  return { ok: !sub.locked, user, sub };
+}
 
 function getFirebaseConfig() {
   const appletConfigPath = path.join(__dirname, "firebase-applet-config.json");
@@ -637,7 +794,7 @@ function getGeminiClient() {
 const WORKSPACE_PAGES = [
   "dashboard", "products", "electronics", "computer", "school", "print",
   "bkash", "nagad", "due", "online-products", "barcode", "product-photos",
-  "cloud", "ai-agent", "reya-ai", "admin", "settings"
+  "cloud", "ai-agent", "admin", "settings"
 ];
 
 const WORKSPACE_TOOLS = [
@@ -649,7 +806,7 @@ const WORKSPACE_TOOLS = [
       properties: {
         page: {
           type: Type.STRING,
-          description: "Target page ID: dashboard, products, electronics, computer, school, print, bkash, nagad, due, online-products, barcode, product-photos, cloud, ai-agent, reya-ai, admin, or settings."
+          description: "Target page ID: dashboard, products, electronics, computer, school, print, bkash, nagad, due, online-products, barcode, product-photos, cloud, ai-agent, admin, or settings."
         }
       },
       required: ["page"]
@@ -781,12 +938,12 @@ const WORKSPACE_TOOLS = [
       type: Type.OBJECT,
       properties: {
         customerName: { type: Type.STRING, description: "Customer name." },
-        phone: { type: Type.STRING, description: "bKash mobile number." },
-        type: { type: Type.STRING, description: "cash-in, cash-out, payment, or send-money." },
+        phone: { type: Type.STRING, description: "bKash mobile number (optional when type is float)." },
+        type: { type: Type.STRING, description: "cash-in, cash-out, payment, send-money, or float." },
         amount: { type: Type.NUMBER, description: "Amount in BDT." },
         note: { type: Type.STRING, description: "Optional note." }
       },
-      required: ["phone", "amount"]
+      required: ["amount"]
     }
   },
   {
@@ -796,12 +953,12 @@ const WORKSPACE_TOOLS = [
       type: Type.OBJECT,
       properties: {
         customerName: { type: Type.STRING, description: "Customer name." },
-        phone: { type: Type.STRING, description: "Nagad mobile number." },
-        type: { type: Type.STRING, description: "cash-in, cash-out, payment, or send-money." },
+        phone: { type: Type.STRING, description: "Nagad mobile number (optional when type is float)." },
+        type: { type: Type.STRING, description: "cash-in, cash-out, payment, send-money, or float." },
         amount: { type: Type.NUMBER, description: "Amount in BDT." },
         note: { type: Type.STRING, description: "Optional note." }
       },
-      required: ["phone", "amount"]
+      required: ["amount"]
     }
   },
   {
@@ -918,8 +1075,8 @@ const WORKSPACE_TOOLS = [
     }
   },
   {
-    name: "saveReyaMemory",
-    description: "Save an important preference, project, note, or reminder into Reya AI long-term memory.",
+    name: "saveJarvisMemory",
+    description: "Save an important business rule, supplier note, preference, or reminder into Jarvis long-term memory.",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -931,14 +1088,14 @@ const WORKSPACE_TOOLS = [
   },
   {
     name: "controlAssistant",
-    description: "Control Jarvis or Reya AI settings such as enabling/disabling voice replies, clearing chat, or switching assistant.",
+    description: "Control Jarvis settings such as enabling/disabling voice replies, clearing chat, or opening the AI Agent page.",
     parameters: {
       type: Type.OBJECT,
       properties: {
-        target: { type: Type.STRING, description: "jarvis or reya." },
+        target: { type: Type.STRING, description: "jarvis." },
         action: { type: Type.STRING, description: "voice_on, voice_off, clear_chat, or open." }
       },
-      required: ["target", "action"]
+      required: ["action"]
     }
   }
 ];
@@ -960,78 +1117,112 @@ function extractGroundingSources(response) {
   return sources;
 }
 
+async function generateWithRetry(ai, params, maxAttempts = 2) {
+  let lastErr = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await ai.models.generateContent(params);
+    } catch (err) {
+      lastErr = err;
+      const status = Number(err?.status) || 0;
+      const retriable = status === 429 || status >= 500 || /timeout|network|ECONNRESET|ETIMEDOUT/i.test(String(err?.message || ""));
+      if (!retriable || attempt >= maxAttempts) throw err;
+      await new Promise((r) => setTimeout(r, 700 * attempt));
+    }
+  }
+  throw lastErr;
+}
+
 async function runAgentWithTools(ai, { contents, systemInstruction, useSearch = false }) {
-  const tools = useSearch
-    ? [{ googleSearch: {} }, { functionDeclarations: WORKSPACE_TOOLS }]
-    : [{ functionDeclarations: WORKSPACE_TOOLS }];
-  const config = { systemInstruction, tools };
-  if (useSearch) {
-    config.toolConfig = { includeServerSideToolInvocations: true };
-  }
-
-  const response1 = await ai.models.generateContent({
-    model: "gemini-4-hydrogen",
-    contents,
-    config
-  });
-
-  const calls = Array.isArray(response1.functionCalls) ? response1.functionCalls : [];
-  const actions = calls.map((call) => ({
-    name: String(call.name || ""),
-    args: call.args && typeof call.args === "object" ? call.args : {}
-  }));
-  const sources = extractGroundingSources(response1);
-
-  if (!calls.length) {
-    return {
-      reply: (response1.text || "").trim(),
-      actions: [],
-      sources
-    };
-  }
-
-  let reply = (response1.text || "").trim();
-  const previousContent = response1.candidates?.[0]?.content;
-  if (previousContent) {
-    const followConfig = { systemInstruction };
-    if (useSearch) {
-      followConfig.tools = [{ googleSearch: {} }];
+  const executePass = async (enableSearch) => {
+    const tools = enableSearch
+      ? [{ googleSearch: {} }, { functionDeclarations: WORKSPACE_TOOLS }]
+      : [{ functionDeclarations: WORKSPACE_TOOLS }];
+    const config = { systemInstruction, tools };
+    if (enableSearch) {
+      config.toolConfig = { includeServerSideToolInvocations: true };
     }
-    const response2 = await ai.models.generateContent({
+
+    const response1 = await generateWithRetry(ai, {
       model: "gemini-4-hydrogen",
-      contents: [
-        ...contents,
-        previousContent,
-        {
-          role: "user",
-          parts: calls.map((call) => ({
-            functionResponse: {
-              id: call.id,
-              name: call.name,
-              response: {
-                status: "dispatched_to_workspace",
-                action: call.name,
-                args: call.args || {}
-              }
-            }
-          }))
-        }
-      ],
-      config: followConfig
+      contents,
+      config
     });
-    const text2 = (response2.text || "").trim();
-    if (text2) reply = text2;
-    for (const s of extractGroundingSources(response2)) {
-      if (!sources.some((x) => x.url === s.url)) sources.push(s);
-    }
-  }
 
-  return { reply, actions, sources };
+    const calls = Array.isArray(response1.functionCalls) ? response1.functionCalls : [];
+    const actions = calls.map((call) => ({
+      name: String(call.name || ""),
+      args: call.args && typeof call.args === "object" ? call.args : {}
+    }));
+    const sources = extractGroundingSources(response1);
+
+    if (!calls.length) {
+      return {
+        reply: (response1.text || "").trim(),
+        actions: [],
+        sources
+      };
+    }
+
+    let reply = (response1.text || "").trim();
+    const previousContent = response1.candidates?.[0]?.content;
+    if (previousContent) {
+      const followConfig = { systemInstruction, tools };
+      if (enableSearch) {
+        followConfig.toolConfig = { includeServerSideToolInvocations: true };
+      }
+      const response2 = await generateWithRetry(ai, {
+        model: "gemini-4-hydrogen",
+        contents: [
+          ...contents,
+          previousContent,
+          {
+            role: "user",
+            parts: calls.map((call) => ({
+              functionResponse: {
+                id: call.id,
+                name: call.name,
+                response: {
+                  status: "dispatched_to_workspace",
+                  action: call.name,
+                  args: call.args || {}
+                }
+              }
+            }))
+          }
+        ],
+        config: followConfig
+      });
+      const text2 = (response2.text || "").trim();
+      if (text2) reply = text2;
+      for (const s of extractGroundingSources(response2)) {
+        if (!sources.some((x) => x.url === s.url)) sources.push(s);
+      }
+    }
+
+    return { reply, actions, sources };
+  };
+
+  try {
+    const firstResult = await executePass(useSearch);
+    if (firstResult.reply || firstResult.actions.length) return firstResult;
+    if (useSearch) {
+      const fallbackResult = await executePass(false);
+      if (fallbackResult.reply || fallbackResult.actions.length) return fallbackResult;
+    }
+    return firstResult;
+  } catch (err) {
+    const status = Number(err?.status) || 0;
+    if (useSearch && (status === 400 || /tool|search|argument/i.test(String(err?.message || "")))) {
+      return await executePass(false);
+    }
+    throw err;
+  }
 }
 
 function buildNormalizedHistory(history) {
   const contents = [];
-  for (const item of Array.isArray(history) ? history.slice(-12) : []) {
+  for (const item of Array.isArray(history) ? history.slice(-14) : []) {
     if (!item || item.isError || typeof item.text !== "string") continue;
     const text = item.text.trim().slice(0, 4000);
     if (!text) continue;
@@ -1049,103 +1240,87 @@ function buildNormalizedHistory(history) {
   return contents;
 }
 
-app.post("/api/ai-agent/chat", express.json({ limit: "1mb" }), async (req, res) => {
-  if (!adminStore.settings.enableAiAgents) {
-    return res.status(403).json({ error: "AI Agents are currently disabled by the site administrator." });
-  }
-  const body = req.body || {};
-  const message = typeof body.message === "string" ? body.message.trim() : "";
-  if (!message || message.length > 4000) {
-    return res.status(400).json({ error: "Please enter a valid message (up to 4000 characters)." });
-  }
-
-  const ai = getGeminiClient();
-  if (!ai) {
-    return res.status(503).json({
-      error: "AI Agent service is unavailable because GEMINI_API_KEY is not configured on the server."
-    });
-  }
-
-  const lang = body.language === "en" ? "en" : "bn";
-  const context = body.context && typeof body.context === "object" ? body.context : {};
-  const contents = buildNormalizedHistory(body.history);
-  contents.push({ role: "user", parts: [{ text: message }] });
-
-  const systemInstruction = [
-    "You are JARVIS, the all-in-one AI Agent with full control over Sera Business Hub.",
-    `You can directly control every workspace module via function calls: ${WORKSPACE_PAGES.join(", ")}, plus adding/selling/restocking products, computer services, school students/questions, card/photo print orders, bKash & Nagad agent transactions, due ledger entries & payments, online products filtering, barcode price lookup & camera scanner, product photo search, cloud storage folders/search, PDF report export, dark/night/light theme, language switching, business settings, and assistant voice/chat controls.`,
-    "Whenever the user asks to open a page, change settings, add/sell/update data, search, or perform an action in any module, CALL the matching workspace tool(s) immediately instead of only explaining how to do it manually.",
-    "You also cover Security & Privacy guidance, Personal/Task management, and PC/Tech support.",
-    `Preferred UI language: ${lang === "en" ? "English" : "Bengali (বাংলা)"}. Respond in the same language the user writes in, defaulting to ${lang === "en" ? "English" : "Bengali"} when ambiguous.`,
-    "Keep responses clear, practical, and concise. Never invent numbers or claim an action happened unless you called the corresponding tool.",
-    `Current live workspace context: ${JSON.stringify(context).slice(0, 6000)}`
-  ].join("\n");
-
-  try {
-    const result = await runAgentWithTools(ai, { contents, systemInstruction, useSearch: false });
-    if (!result.reply && !result.actions.length) {
-      return res.status(502).json({ error: "Jarvis received an empty response. Please try again." });
+function getConfiguredAiProviders() {
+  return [
+    {
+      id: "gemini",
+      label: "Google AI Studio (Gemini)",
+      secretName: "GEMINI_API_KEY",
+      model: "gemini-4-hydrogen",
+      configured: Boolean((process.env.GEMINI_API_KEY || "").trim())
     }
-    return res.json({
-      reply: result.reply || (lang === "en" ? "Action dispatched to your workspace." : "ওয়ার্কস্পেসে নির্দেশনা পাঠানো হয়েছে।"),
-      actions: result.actions,
-      model: "gemini-4-hydrogen"
-    });
-  } catch (err) {
-    const status = Number.isInteger(err?.status) && err.status >= 400 && err.status < 600 ? err.status : 502;
-    return res.status(status).json({
-      error: err?.message || "Failed to get a response from Jarvis AI."
-    });
+  ];
+}
+
+function formatProviderError(err, lang) {
+  const msg = String(err?.message || "Failed to get a response from Gemini.");
+  const status = Number(err?.status) || 0;
+  if (status === 401 || status === 403 || /PERMISSION_DENIED|API_KEY_INVALID|invalid_api_key|incorrect api key|unauthorized/i.test(msg)) {
+    return {
+      status: status || 403,
+      error:
+        lang === "en"
+          ? "Gemini API key is missing or invalid. Please check GEMINI_API_KEY in Settings > Secrets."
+          : "Gemini API key সঠিক নয় বা সেট করা নেই। Settings > Secrets থেকে GEMINI_API_KEY যাচাই করুন।"
+    };
   }
+  if (status === 429 || /RESOURCE_EXHAUSTED|quota|rate_limit|insufficient_quota/i.test(msg)) {
+    return {
+      status: 429,
+      error:
+        lang === "en"
+          ? "Gemini rate limit or quota reached. Please wait a moment and try again."
+          : "Gemini কোটা বা রিকোয়েস্ট সীমা পূর্ণ হয়েছে। কিছুক্ষণ পর আবার চেষ্টা করুন।"
+    };
+  }
+  return {
+    status: status >= 400 && status < 600 ? status : 502,
+    error: msg
+  };
+}
+
+app.get("/api/ai-agent/providers", (_req, res) => {
+  res.json({ providers: getConfiguredAiProviders() });
 });
 
-app.post("/api/ai-agent/reya", express.json({ limit: "12mb" }), async (req, res) => {
+app.post("/api/ai-agent/chat", express.json({ limit: "12mb" }), async (req, res) => {
   if (!adminStore.settings.enableAiAgents) {
     return res.status(403).json({ error: "AI Agents are currently disabled by the site administrator." });
   }
+  const subCheck = await checkUserSubscriptionGate(req);
+  if (!subCheck.ok) {
+    return res.status(402).json({
+      error: "৭ দিনের ফ্রি ট্রায়াল শেষ হয়েছে। ব্যবহার চালিয়ে যেতে বিকাশ বা নগদে ৳২০০ পেমেন্ট করুন।",
+      subscriptionRequired: true,
+      subscription: subCheck.sub
+    });
+  }
   const body = req.body || {};
+  const lang = body.language === "en" ? "en" : "bn";
   const message = typeof body.message === "string" ? body.message.trim() : "";
   const attachment = body.attachment && typeof body.attachment === "object" ? body.attachment : null;
   if ((!message && !attachment) || message.length > 4000) {
-    return res.status(400).json({ error: "Please enter a valid message or attach a file." });
-  }
-
-  const ai = getGeminiClient();
-  if (!ai) {
-    return res.status(503).json({
-      error: "Reya AI is unavailable because GEMINI_API_KEY is not configured on the server."
+    return res.status(400).json({
+      error:
+        lang === "en"
+          ? "Please enter a valid message or attach a file (up to 4000 characters)."
+          : "সঠিক প্রশ্ন লিখুন অথবা ফাইল/ছবি সংযুক্ত করুন (সর্বোচ্চ ৪০০০ অক্ষর)।"
     });
   }
 
-  const lang = body.language === "en" ? "en" : "bn";
+  const providers = getConfiguredAiProviders();
+  const chosen = providers[0];
+  if (!chosen.configured) {
+    const hints =
+      lang === "en"
+        ? "Google AI Studio (Gemini) is not configured yet. Add GEMINI_API_KEY in Settings > Secrets."
+        : "Google AI Studio (Gemini) এখনো সেট করা নেই। Settings > Secrets প্যানেলে GEMINI_API_KEY যুক্ত করুন।";
+    return res.status(503).json({ error: hints, providers });
+  }
+
   const memory = Array.isArray(body.memory) ? body.memory.slice(0, 30) : [];
   const context = body.context && typeof body.context === "object" ? body.context : {};
   const useSearch = Boolean(body.useSearch);
-  const contents = buildNormalizedHistory(body.history);
-
-  const userParts = [];
-  if (attachment) {
-    const fileName = String(attachment.name || "file").slice(0, 120);
-    const mimeType = String(attachment.mimeType || "application/octet-stream").slice(0, 100);
-    if (typeof attachment.textContent === "string" && attachment.textContent.trim()) {
-      userParts.push({
-        text: `[Attached file: ${fileName} (${mimeType})]\n${attachment.textContent.slice(0, 30000)}`
-      });
-    } else if (
-      typeof attachment.dataBase64 === "string" &&
-      attachment.dataBase64.length > 0 &&
-      attachment.dataBase64.length <= 8500000
-    ) {
-      userParts.push({
-        inlineData: {
-          mimeType,
-          data: attachment.dataBase64
-        }
-      });
-    }
-  }
-  userParts.push({ text: message || "Analyze this attached file and summarize the key points." });
-  contents.push({ role: "user", parts: userParts });
 
   const memoryLines = memory
     .filter((m) => m && typeof m.note === "string" && m.note.trim())
@@ -1153,34 +1328,67 @@ app.post("/api/ai-agent/reya", express.json({ limit: "12mb" }), async (req, res)
     .join("\n");
 
   const systemInstruction = [
-    "You are REYA, a sharp and efficient AI assistant with full control over Sera Business Hub.",
-    "Always introduce yourself as REYA when asked who you are. Calm, direct, clear, and practical.",
-    `You can directly control every workspace module via function calls: ${WORKSPACE_PAGES.join(", ")}, plus adding/selling/restocking products, computer services, school students/questions, card/photo print orders, bKash & Nagad agent transactions, due ledger entries & payments, online products filtering, barcode price lookup & camera scanner, product photo search, cloud storage folders/search, PDF report export, dark/night/light theme, language switching, business settings, Reya long-term memory, and assistant voice/chat controls.`,
-    "Whenever the user asks to open a page, save a memory, add/update business records, search, or control any module, CALL the matching workspace tool(s) immediately.",
-    "You also specialize in analyzing attached files/images/PDFs/code and live web research.",
-    `Preferred UI language: ${lang === "en" ? "English" : "Bengali (বাংলা)"}. Respond in the same language the user writes in, defaulting to ${lang === "en" ? "English" : "Bengali"}.`,
+    "You are JARVIS, the flagship AI Agent & Business Co-Pilot inside Sera Business Hub.",
+    `You can directly control every workspace module via function calls: ${WORKSPACE_PAGES.join(", ")}, adding/selling/restocking products, computer services, school students/questions, card/photo print orders, bKash & Nagad agent transactions (including float load), due ledger entries & payments, online products filtering, barcode price lookup & camera scanner, product photo search, cloud storage folders/search, PDF report export, dark/night/light theme, language switching, business settings, long-term Jarvis memory, and voice/chat controls.`,
+    "Whenever the user asks to open a page, remember a fact, change settings, add/sell/update business data, search, or perform an action in any module, CALL the matching workspace tool(s) immediately instead of only explaining how to do it manually.",
+    "You also specialize in analyzing uploaded receipts/invoices/photos/PDFs/text files, live Google web research (when enabled), Security & Privacy guidance, Personal/Task planning, bKash/Nagad agent accounting audits, and PC/Tech support.",
+    `Preferred UI language: ${lang === "en" ? "English" : "Bengali (বাংলা)"}. Respond in the same language the user writes in, defaulting to ${lang === "en" ? "English" : "Bengali"} when ambiguous.`,
+    "Format replies cleanly with short headings or bullet points where helpful. Never invent numbers or claim an action happened unless you called the corresponding tool.",
     memoryLines ? `User long-term memory:\n${memoryLines}` : "",
-    `Current live workspace context: ${JSON.stringify(context).slice(0, 5000)}`
+    `Current live workspace context: ${JSON.stringify(context).slice(0, 6500)}`
   ]
     .filter(Boolean)
     .join("\n");
 
+  const finalPromptText =
+    message ||
+    (lang === "en"
+      ? "Analyze this attached file/receipt and extract actionable items or summary."
+      : "সংযুক্ত ফাইল বা রসিদটি বিশ্লেষণ করে মূল তথ্য ও করণীয় সাজিয়ে দাও।");
+
   try {
+    const ai = getGeminiClient();
+    const contents = buildNormalizedHistory(body.history);
+    const userParts = [];
+    if (attachment) {
+      const fileName = String(attachment.name || "file").slice(0, 120);
+      const mimeType = String(attachment.mimeType || "application/octet-stream").slice(0, 100);
+      if (typeof attachment.textContent === "string" && attachment.textContent.trim()) {
+        userParts.push({
+          text: `[Attached file: ${fileName} (${mimeType})]\n${attachment.textContent.slice(0, 30000)}`
+        });
+      } else if (
+        typeof attachment.dataBase64 === "string" &&
+        attachment.dataBase64.length > 0 &&
+        attachment.dataBase64.length <= 8500000
+      ) {
+        userParts.push({
+          inlineData: { mimeType, data: attachment.dataBase64 }
+        });
+      }
+    }
+    userParts.push({ text: finalPromptText });
+    contents.push({ role: "user", parts: userParts });
     const result = await runAgentWithTools(ai, { contents, systemInstruction, useSearch });
+
     if (!result.reply && !result.actions.length) {
-      return res.status(502).json({ error: "Reya received an empty response. Please try again." });
+      return res.status(502).json({
+        error: lang === "en" ? "Jarvis received an empty response. Please try again." : "Jarvis কোনো উত্তর পায়নি। আবার চেষ্টা করুন।"
+      });
     }
     return res.json({
-      reply: result.reply || (lang === "en" ? "Action dispatched to your workspace." : "ওয়ার্কস্পেসে নির্দেশনা পাঠানো হয়েছে।"),
+      reply:
+        result.reply ||
+        (lang === "en" ? "Action dispatched to your workspace." : "ওয়ার্কস্পেসে নির্দেশনা পাঠানো হয়েছে।"),
       actions: result.actions,
       sources: result.sources,
-      model: "gemini-4-hydrogen"
+      provider: chosen.id,
+      providerLabel: chosen.label,
+      model: chosen.model
     });
   } catch (err) {
-    const status = Number.isInteger(err?.status) && err.status >= 400 && err.status < 600 ? err.status : 502;
-    return res.status(status).json({
-      error: err?.message || "Failed to get a response from Reya AI."
-    });
+    const formatted = formatProviderError(err, lang);
+    return res.status(formatted.status).json({ error: formatted.error });
   }
 });
 
@@ -1213,6 +1421,14 @@ app.use("/api/cloud", async (req, res, next) => {
   }
   const user = await userFromRequest(req);
   if (!user) return res.status(401).json({ error: "Please sign in first." });
+  const sub = getOrCreateUserSubscription(user, Boolean(await resolveAdminActor(req)));
+  if (sub.locked) {
+    return res.status(402).json({
+      error: "৭ দিনের ফ্রি ট্রায়াল শেষ হয়েছে। ব্যবহার চালিয়ে যেতে বিকাশ বা নগদে ৳২০০ পেমেন্ট করুন।",
+      subscriptionRequired: true,
+      subscription: sub
+    });
+  }
   req.cloudUser = user;
   next();
 });
@@ -1595,11 +1811,107 @@ app.post("/api/auth/logout", (req, res) => {
   res.json({ ok: true });
 });
 
+// Subscription & Weekly bKash / Nagad Payment API (/api/subscription/*)
+app.get("/api/subscription/status", async (req, res) => {
+  res.setHeader("cache-control", "no-store");
+  const adminActor = await resolveAdminActor(req);
+  const user = await userFromRequest(req);
+  const sub = getOrCreateUserSubscription(user, Boolean(adminActor));
+  res.json({ subscription: sub });
+});
+
+app.post("/api/subscription/pay", express.json({ limit: "16kb" }), async (req, res) => {
+  if (!verifyCookieOrigin(req)) {
+    return res.status(403).json({ error: "Cross-origin request rejected." });
+  }
+  const user = await userFromRequest(req);
+  if (!user || !user.uid || user.uid === "local-workspace") {
+    return res.status(401).json({ error: "পেমেন্ট সম্পন্ন করতে আগে লগইন করুন।" });
+  }
+
+  const b = req.body && typeof req.body === "object" ? req.body : {};
+  const method = String(b.method || "").trim().toLowerCase();
+  if (method !== "bkash" && method !== "nagad") {
+    return res.status(400).json({ error: "বিকাশ (bkash) অথবা নগদ (nagad) সিলেক্ট করুন।" });
+  }
+
+  const senderPhone = String(b.senderPhone || "").replace(/[^0-9]/g, "");
+  if (!/^01[3-9]\d{8}$/.test(senderPhone)) {
+    return res.status(400).json({ error: "সঠিক ১১ সংখ্যার মোবাইল নম্বর দিন (যেমন: 017XXXXXXXX)।" });
+  }
+
+  const trxId = String(b.trxId || "").trim().toUpperCase();
+  if (!/^[A-Z0-9]{6,24}$/.test(trxId)) {
+    return res.status(400).json({ error: "সঠিক Transaction ID (কমপক্ষে ৬ অক্ষরের TrxID) দিন।" });
+  }
+
+  if (subscriptionStore.usedTrxIds.includes(trxId)) {
+    return res.status(409).json({ error: "এই Transaction ID আগেই ব্যবহার করা হয়েছে। নতুন TrxID দিন।" });
+  }
+
+  const plan = getSubscriptionPlanConfig();
+  const amount = Math.floor(Number(b.amount) || 0);
+  if (!Number.isFinite(amount) || amount < plan.weeklyPrice) {
+    return res.status(400).json({ error: `সর্বনিম্ন ৳${plan.weeklyPrice} (১ সপ্তাহ) পেমেন্ট করতে হবে।` });
+  }
+
+  const weeks = Math.max(1, Math.floor(amount / plan.weeklyPrice));
+  const now = Date.now();
+  const currentSub = getOrCreateUserSubscription(user, false);
+  const acct = subscriptionStore.accounts[user.uid];
+  const baseTime = Math.max(now, Number(acct.paidUntil) || 0, Number(acct.trialEndsAt) || 0);
+  const newPaidUntil = baseTime + weeks * 7 * DAY_MS;
+
+  acct.paidUntil = newPaidUntil;
+  acct.lastPaymentAt = now;
+  acct.updatedAt = now;
+  subscriptionStore.usedTrxIds.push(trxId);
+
+  const payment = {
+    id: crypto.randomUUID(),
+    uid: user.uid,
+    email: String(user.email || ""),
+    name: String(user.name || currentSub.name || ""),
+    method,
+    senderPhone,
+    trxId,
+    amount,
+    weeks,
+    paidUntil: newPaidUntil,
+    status: "active",
+    createdAt: now
+  };
+  subscriptionStore.payments.unshift(payment);
+  if (subscriptionStore.payments.length > 500) {
+    subscriptionStore.payments = subscriptionStore.payments.slice(0, 500);
+  }
+  saveSubscriptionStore();
+  recordAdminAudit("SUBSCRIPTION_PAID", user.email || user.uid, `${method.toUpperCase()} ৳${amount} (${weeks}w) TrxID:${trxId}`);
+
+  const updatedSub = getOrCreateUserSubscription(user, false);
+  res.status(201).json({ ok: true, payment, subscription: updatedSub });
+});
+
 // Persistent Workspace Business Database API (/api/workspace/*)
 function ownsWorkspaceDoc(coll, doc, uid) {
   if (!doc || typeof doc !== "object") return false;
   return coll === "onlineProducts" ? doc.ownerUid === uid : doc.uid === uid;
 }
+
+app.use("/api/workspace", async (req, res, next) => {
+  if (req.method === "OPTIONS" || (req.method === "GET" && req.path === "/docs/onlineProducts" && req.query.district && req.query.mine !== "1")) {
+    return next();
+  }
+  const subCheck = await checkUserSubscriptionGate(req);
+  if (!subCheck.ok) {
+    return res.status(402).json({
+      error: "৭ দিনের ফ্রি ট্রায়াল শেষ হয়েছে। ব্যবহার চালিয়ে যেতে বিকাশ বা নগদে ৳২০০ পেমেন্ট করুন।",
+      subscriptionRequired: true,
+      subscription: subCheck.sub
+    });
+  }
+  next();
+});
 
 app.get("/api/workspace/docs/:coll", async (req, res) => {
   res.setHeader("cache-control", "no-store");
@@ -1918,6 +2230,25 @@ app.get("/api/admin/overview", requireAdminMiddleware, (_req, res) => {
       envPasscodeConfigured: Boolean(String(process.env.ADMIN_PASSCODE || "")),
       uptimeSeconds: Math.floor(process.uptime())
     },
+    subscriptions: (() => {
+      const now = Date.now();
+      const accts = Object.values(subscriptionStore.accounts || {});
+      const activePaidCount = accts.filter((a) => (Number(a.paidUntil) || 0) > now).length;
+      const activeTrialCount = accts.filter((a) => (Number(a.paidUntil) || 0) <= now && (Number(a.trialEndsAt) || 0) > now).length;
+      const expiredCount = accts.filter((a) => Math.max(Number(a.paidUntil) || 0, Number(a.trialEndsAt) || 0) <= now).length;
+      const totalRevenue = subscriptionStore.payments
+        .filter((p) => p.status !== "revoked")
+        .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
+      return {
+        accountsCount: accts.length,
+        activePaidCount,
+        activeTrialCount,
+        expiredCount,
+        totalRevenue,
+        payments: subscriptionStore.payments.slice(0, 60),
+        accounts: accts.slice().sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).slice(0, 60)
+      };
+    })(),
     cloud: {
       totalFiles: filesList.length,
       totalFolders: foldersList.length,
@@ -1945,10 +2276,63 @@ app.put("/api/admin/settings", requireAdminMiddleware, express.json({ limit: "32
     enableAiAgents: b.enableAiAgents !== undefined ? Boolean(b.enableAiAgents) : adminStore.settings.enableAiAgents,
     enableOnlineCatalog: b.enableOnlineCatalog !== undefined ? Boolean(b.enableOnlineCatalog) : adminStore.settings.enableOnlineCatalog,
     supportPhone: String(b.supportPhone || "").trim().slice(0, 40),
-    supportEmail: String(b.supportEmail || "").trim().slice(0, 120)
+    supportEmail: String(b.supportEmail || "").trim().slice(0, 120),
+    subscriptionEnabled: b.subscriptionEnabled !== undefined ? Boolean(b.subscriptionEnabled) : adminStore.settings.subscriptionEnabled,
+    subscriptionTrialDays: b.subscriptionTrialDays !== undefined ? Math.max(1, Math.min(30, Number(b.subscriptionTrialDays) || 7)) : adminStore.settings.subscriptionTrialDays,
+    subscriptionWeeklyPrice: b.subscriptionWeeklyPrice !== undefined ? Math.max(1, Math.min(50000, Number(b.subscriptionWeeklyPrice) || 200)) : adminStore.settings.subscriptionWeeklyPrice,
+    subscriptionBkashNumber: b.subscriptionBkashNumber !== undefined ? String(b.subscriptionBkashNumber || "").replace(/[^0-9+]/g, "").slice(0, 20) : adminStore.settings.subscriptionBkashNumber,
+    subscriptionBkashType: ["Personal", "Merchant", "Agent"].includes(b.subscriptionBkashType) ? b.subscriptionBkashType : adminStore.settings.subscriptionBkashType,
+    subscriptionNagadNumber: b.subscriptionNagadNumber !== undefined ? String(b.subscriptionNagadNumber || "").replace(/[^0-9+]/g, "").slice(0, 20) : adminStore.settings.subscriptionNagadNumber,
+    subscriptionNagadType: ["Personal", "Merchant", "Agent"].includes(b.subscriptionNagadType) ? b.subscriptionNagadType : adminStore.settings.subscriptionNagadType
   };
-  recordAdminAudit("UPDATE_SITE_SETTINGS", req.adminAuth.actor, "Updated site controls & announcements");
+  recordAdminAudit("UPDATE_SITE_SETTINGS", req.adminAuth.actor, "Updated site controls & subscription settings");
   res.json({ ok: true, settings: adminStore.settings });
+});
+
+app.post("/api/admin/subscription/grant", requireAdminMiddleware, express.json({ limit: "16kb" }), (req, res) => {
+  const b = req.body && typeof req.body === "object" ? req.body : {};
+  const uid = String(b.uid || "").trim().slice(0, 128);
+  const days = Math.max(1, Math.min(365, Math.floor(Number(b.days) || 7)));
+  if (!uid) return res.status(400).json({ error: "User ID required." });
+  const now = Date.now();
+  const plan = getSubscriptionPlanConfig();
+  let acct = subscriptionStore.accounts[uid];
+  if (!acct) {
+    acct = {
+      uid,
+      email: "",
+      name: "",
+      trialStartedAt: now,
+      trialEndsAt: now + plan.trialDays * DAY_MS,
+      paidUntil: 0,
+      lastPaymentAt: 0,
+      updatedAt: now
+    };
+    subscriptionStore.accounts[uid] = acct;
+  }
+  const base = Math.max(now, Number(acct.paidUntil) || 0, Number(acct.trialEndsAt) || 0);
+  acct.paidUntil = base + days * DAY_MS;
+  acct.updatedAt = now;
+  saveSubscriptionStore();
+  recordAdminAudit("SUBSCRIPTION_GRANT", req.adminAuth.actor, `Granted +${days} days to ${uid}`);
+  res.json({ ok: true, account: acct });
+});
+
+app.post("/api/admin/subscription/revoke", requireAdminMiddleware, express.json({ limit: "16kb" }), (req, res) => {
+  const paymentId = String(req.body?.paymentId || "").trim();
+  const payment = subscriptionStore.payments.find((p) => p.id === paymentId);
+  if (!payment) return res.status(404).json({ error: "Payment record not found." });
+  payment.status = "revoked";
+  const acct = subscriptionStore.accounts[payment.uid];
+  if (acct) {
+    const deductMs = (Number(payment.weeks) || 1) * 7 * DAY_MS;
+    acct.paidUntil = Math.max(0, (Number(acct.paidUntil) || 0) - deductMs);
+    if (acct.paidUntil <= Date.now()) acct.paidUntil = 0;
+    acct.updatedAt = Date.now();
+  }
+  saveSubscriptionStore();
+  recordAdminAudit("SUBSCRIPTION_REVOKE", req.adminAuth.actor, `Revoked payment ${payment.trxId} (${payment.uid})`);
+  res.json({ ok: true });
 });
 
 app.post("/api/admin/change-passcode", requireAdminMiddleware, express.json({ limit: "16kb" }), (req, res) => {
@@ -2129,6 +2513,11 @@ app.use((req, res, next) => {
     p === "/package-lock.json" ||
     p === "/bun.lock" ||
     p === "/metadata.json" ||
+    p === "/firebase-applet-config.json" ||
+    p === "/firebase-blueprint.json" ||
+    p === "/firestore.rules" ||
+    p === "/eslint.config.mjs" ||
+    p === "/security_spec.md" ||
     p.startsWith("/.git") ||
     p.startsWith("/.env") ||
     p.startsWith("/.cloud-storage") ||

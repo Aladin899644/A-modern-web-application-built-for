@@ -1,7 +1,7 @@
 {
   "name": "sera-business-hub",
   "version": "1.0.0",
-  "description": "Sera Business Hub — Business Inventory, POS, bKash/Nagad Payments, Due Ledger, Cloud Storage, Admin Panel & AI Agents (Jarvis & Reya).",
+  "description": "Sera Business Hub — Business Inventory, POS, bKash/Nagad Payments, Due Ledger, Cloud Storage, Admin Panel & AI Agent (Jarvis).",
   "main": "server.js",
   "scripts": {
     "dev": "node server.js",
@@ -14,6 +14,8 @@
   "license": "ISC",
   "type": "commonjs",
   "devDependencies": {
+    "@firebase/eslint-plugin-security-rules": "^0.0.2",
+    "eslint": "^10.16.0",
     "playwright": "^1.65.1"
   },
   "dependencies": {

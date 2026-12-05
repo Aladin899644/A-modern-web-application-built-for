@@ -114,7 +114,6 @@
       <a href="#product-photos" class="nav-item" data-page="product-photos"><i class="fa-regular fa-images"></i> <span data-i18n="photoMenu">পণ্যের ছবি</span></a>
       <a href="#cloud" class="nav-item" data-page="cloud"><i class="fa-solid fa-cloud"></i> <span data-i18n="cloudStorageMenu">ক্লাউড স্টোরেজ</span></a>
       <a href="#ai-agent" class="nav-item" data-page="ai-agent"><i class="fa-solid fa-robot"></i> <span data-i18n="aiAgentMenu">AI Agent (Jarvis)</span></a>
-      <a href="#reya-ai" class="nav-item" data-page="reya-ai"><i class="fa-solid fa-wand-magic-sparkles"></i> <span data-i18n="reyaMenu">Reya AI</span></a>
       <a href="#admin" class="nav-item" data-page="admin"><i class="fa-solid fa-user-shield"></i> <span data-i18n="adminMenu">অ্যাডমিন প্যানেল</span></a>
       <a href="#settings" class="nav-item" data-page="settings"><i class="fa-solid fa-gear"></i> <span data-i18n="settings">সেটিং</span></a>
     </nav>
@@ -128,6 +127,7 @@
         <span class="search-shortcut" aria-hidden="true">⌕</span>
       </div>
       <div class="nav-actions">
+        <button id="sub-status-pill" class="sub-status-pill" type="button" hidden><i class="fa-solid fa-crown"></i> <span id="sub-status-pill-text">৭ দিন ফ্রি</span></button>
         <span class="secure-label"><i class="fa-solid fa-shield-halved"></i><span data-i18n="secureWorkspace">সুরক্ষিত ওয়ার্কস্পেস</span></span>
         <button id="install-app-btn" class="btn btn-install" type="button" hidden>
           <i class="fa-solid fa-download"></i> <span data-i18n="installApp">অ্যাপ ইনস্টল</span>
@@ -449,88 +449,60 @@
       <div class="page-head">
         <div>
           <h1 data-i18n="jarvisTitle">AI Agent — Jarvis</h1>
-          <p class="page-subtitle" data-i18n="jarvisSubtitle">AI, Security, Data ও Personal Management — সব সহায়তা একসাথে।</p>
+          <p class="page-subtitle" data-i18n="jarvisSubtitle">Google AI Studio (Gemini)-এর মাধ্যমে ব্যবসার সব কাজ এক জায়গায় পরিচালনা করুন।</p>
         </div>
         <div class="jarvis-head-actions">
+          <button type="button" id="jarvis-search-toggle" class="btn btn-secondary jarvis-toggle-active"><i class="fa-solid fa-globe"></i> <span data-i18n="jarvisSearchOn">ওয়েব সার্চ চালু</span></button>
+          <button type="button" id="jarvis-memory-toggle" class="btn btn-secondary"><i class="fa-solid fa-brain"></i> <span data-i18n="jarvisMemoryBtn">মেমোরি</span> (<span id="jarvis-memory-count">0</span>)</button>
           <button type="button" id="jarvis-tts-toggle" class="btn btn-secondary"><i class="fa-solid fa-volume-high"></i> <span data-i18n="jarvisVoiceOff">ভয়েস বন্ধ</span></button>
           <button type="button" id="jarvis-clear-btn" class="btn btn-secondary"><i class="fa-solid fa-trash-can"></i> <span data-i18n="jarvisClear">চ্যাট মুছুন</span></button>
         </div>
       </div>
 
+      <div id="jarvis-memory-panel" class="card jarvis-memory-panel" hidden>
+        <div class="jarvis-memory-head">
+          <h3 data-i18n="jarvisMemoryTitle">Jarvis দীর্ঘমেয়াদী মেমোরি</h3>
+          <span class="hint" data-i18n="jarvisMemoryHint">আপনার গুরুত্বপূর্ণ ব্যবসার নিয়ম, পছন্দ বা রিমাইন্ডার এখানে সেভ করলে Jarvis সবসময় মনে রাখবে।</span>
+        </div>
+        <form id="jarvis-memory-form" class="inline-form">
+          <select id="jarvis-memory-category" aria-label="Memory category">
+            <option value="notes" data-i18n="jarvisMemNotes">নোট</option>
+            <option value="projects" data-i18n="jarvisMemProjects">প্রজেক্ট</option>
+            <option value="preferences" data-i18n="jarvisMemPrefs">পছন্দ</option>
+            <option value="reminders" data-i18n="jarvisMemReminders">রিমাইন্ডার</option>
+          </select>
+          <input id="jarvis-memory-text" type="text" maxlength="300" placeholder="যেমন: আমার দোকানের নাম সেরা এন্টারপ্রাইজ..." data-i18n-placeholder="jarvisMemoryPlaceholder" required>
+          <button type="submit" class="btn btn-primary" data-i18n="jarvisMemorySave">মেমোরি সেভ</button>
+        </form>
+        <div id="jarvis-memory-list" class="jarvis-memory-list"></div>
+      </div>
+
       <div class="card jarvis-card">
+        <div id="jarvis-live-bar" class="jarvis-live-bar"></div>
+
         <div class="jarvis-quick-prompts" id="jarvis-quick-prompts">
-          <button type="button" class="jarvis-chip" data-prompt-key="jarvisPromptData"><i class="fa-solid fa-chart-line"></i> <span data-i18n="jarvisChipData">ব্যবসার ডেটা বিশ্লেষণ</span></button>
+          <button type="button" class="jarvis-chip" data-prompt-key="jarvisPromptData"><i class="fa-solid fa-chart-line"></i> <span data-i18n="jarvisChipData">ব্যবসার সারসংক্ষেপ</span></button>
+          <button type="button" class="jarvis-chip" data-prompt-key="jarvisPromptStock"><i class="fa-solid fa-boxes-stacked"></i> <span data-i18n="jarvisChipStock">কম স্টক ও প্ল্যান</span></button>
+          <button type="button" class="jarvis-chip" data-prompt-key="jarvisPromptWallet"><i class="fa-solid fa-wallet"></i> <span data-i18n="jarvisChipWallet">বিকাশ ও নগদ অডিট</span></button>
           <button type="button" class="jarvis-chip" data-prompt-key="jarvisPromptDue"><i class="fa-solid fa-envelope-open-text"></i> <span data-i18n="jarvisChipDue">বাকি তাগাদা মেসেজ</span></button>
-          <button type="button" class="jarvis-chip" data-prompt-key="jarvisPromptSecurity"><i class="fa-solid fa-shield-halved"></i> <span data-i18n="jarvisChipSecurity">সিকিউরিটি ও সেফটি</span></button>
-          <button type="button" class="jarvis-chip" data-prompt-key="jarvisPromptTasks"><i class="fa-solid fa-list-check"></i> <span data-i18n="jarvisChipTasks">ডেইলি টাস্ক ম্যানেজার</span></button>
-          <button type="button" class="jarvis-chip" data-prompt-key="jarvisPromptPc"><i class="fa-solid fa-laptop-medical"></i> <span data-i18n="jarvisChipPc">PC ও টেক সাপোর্ট</span></button>
+          <button type="button" class="jarvis-chip" data-prompt-key="jarvisPromptFile"><i class="fa-solid fa-file-circle-check"></i> <span data-i18n="jarvisChipFile">রসিদ / ফাইল বিশ্লেষণ</span></button>
+          <button type="button" class="jarvis-chip" data-prompt-key="jarvisPromptSearch"><i class="fa-solid fa-magnifying-glass"></i> <span data-i18n="jarvisChipSearch">লাইভ ওয়েব সার্চ</span></button>
         </div>
 
         <div id="jarvis-messages" class="jarvis-messages" aria-live="polite"></div>
 
+        <div id="jarvis-file-chip" class="jarvis-file-chip" hidden>
+          <i class="fa-solid fa-paperclip"></i>
+          <span id="jarvis-file-name"></span>
+          <button type="button" id="jarvis-file-remove" class="jarvis-copy-btn" aria-label="Remove attachment">✕</button>
+        </div>
+
         <form id="jarvis-form" class="jarvis-form">
-          <input id="jarvis-input" type="text" maxlength="4000" autocomplete="off" placeholder="Jarvis-কে জিজ্ঞাসা করুন (ব্যবসা, ডেটা, সিকিউরিটি বা টাস্ক)..." data-i18n-placeholder="jarvisPlaceholder" required>
+          <input id="jarvis-file-input" type="file" accept="image/*,.pdf,.txt,.md,.csv,.json,.js,.ts,.py,.html,.css" hidden>
+          <button type="button" id="jarvis-attach-btn" class="btn btn-secondary" title="Attach file or image"><i class="fa-solid fa-paperclip"></i></button>
+          <input id="jarvis-input" type="text" maxlength="4000" autocomplete="off" placeholder="Jarvis-কে বলুন বা ছবি/ফাইল সংযুক্ত করুন (যেমন: বিক্রি, বাকি, বিকাশ বা সার্চ)..." data-i18n-placeholder="jarvisPlaceholder">
           <button type="button" id="jarvis-mic-btn" class="btn btn-secondary" title="Voice input"><i class="fa-solid fa-microphone"></i></button>
           <button type="submit" id="jarvis-send-btn" class="btn btn-primary"><i class="fa-solid fa-paper-plane"></i> <span data-i18n="jarvisSend">পাঠান</span></button>
-        </form>
-      </div>
-    </section>
-
-    <section id="page-reya-ai" class="page">
-      <div class="page-head">
-        <div>
-          <h1 data-i18n="reyaTitle">Reya AI</h1>
-          <p class="page-subtitle" data-i18n="reyaSubtitle">ফাইল বিশ্লেষণ, ওয়েব সার্চ, দীর্ঘমেয়াদী মেমোরি ও টাস্ক অ্যাসিস্ট্যান্ট।</p>
-        </div>
-        <div class="jarvis-head-actions">
-          <button type="button" id="reya-search-toggle" class="btn btn-secondary reya-toggle-active"><i class="fa-solid fa-globe"></i> <span data-i18n="reyaSearchOn">ওয়েব সার্চ চালু</span></button>
-          <button type="button" id="reya-memory-toggle" class="btn btn-secondary"><i class="fa-solid fa-brain"></i> <span data-i18n="reyaMemoryBtn">মেমোরি</span> (<span id="reya-memory-count">0</span>)</button>
-          <button type="button" id="reya-tts-toggle" class="btn btn-secondary"><i class="fa-solid fa-volume-high"></i> <span data-i18n="jarvisVoiceOff">ভয়েস বন্ধ</span></button>
-          <button type="button" id="reya-clear-btn" class="btn btn-secondary"><i class="fa-solid fa-trash-can"></i> <span data-i18n="jarvisClear">চ্যাট মুছুন</span></button>
-        </div>
-      </div>
-
-      <div id="reya-memory-panel" class="card reya-memory-panel" hidden>
-        <div class="reya-memory-head">
-          <h3 data-i18n="reyaMemoryTitle">Reya দীর্ঘমেয়াদী মেমোরি</h3>
-          <span class="hint" data-i18n="reyaMemoryHint">আপনার গুরুত্বপূর্ণ তথ্য এখানে সেভ করলে Reya পরবর্তী কথোপকথনে মনে রাখবে।</span>
-        </div>
-        <form id="reya-memory-form" class="inline-form">
-          <select id="reya-memory-category">
-            <option value="notes" data-i18n="reyaMemNotes">নোট</option>
-            <option value="projects" data-i18n="reyaMemProjects">প্রজেক্ট</option>
-            <option value="preferences" data-i18n="reyaMemPrefs">পছন্দ</option>
-            <option value="reminders" data-i18n="reyaMemReminders">রিমাইন্ডার</option>
-          </select>
-          <input id="reya-memory-text" type="text" maxlength="300" placeholder="যেমন: আমার দোকানের নাম সেরা এন্টারপ্রাইজ..." data-i18n-placeholder="reyaMemoryPlaceholder" required>
-          <button type="submit" class="btn btn-primary" data-i18n="reyaMemorySave">মেমোরি সেভ</button>
-        </form>
-        <div id="reya-memory-list" class="reya-memory-list"></div>
-      </div>
-
-      <div class="card jarvis-card">
-        <div class="jarvis-quick-prompts" id="reya-quick-prompts">
-          <button type="button" class="jarvis-chip" data-prompt-key="reyaPromptFile"><i class="fa-solid fa-file-circle-check"></i> <span data-i18n="reyaChipFile">ফাইল / ছবি বিশ্লেষণ</span></button>
-          <button type="button" class="jarvis-chip" data-prompt-key="reyaPromptSearch"><i class="fa-solid fa-magnifying-glass"></i> <span data-i18n="reyaChipSearch">ওয়েব রিসার্চ</span></button>
-          <button type="button" class="jarvis-chip" data-prompt-key="reyaPromptCode"><i class="fa-solid fa-code"></i> <span data-i18n="reyaChipCode">কোড ও টেক হেল্প</span></button>
-          <button type="button" class="jarvis-chip" data-prompt-key="reyaPromptPlan"><i class="fa-solid fa-calendar-check"></i> <span data-i18n="reyaChipPlan">টাস্ক প্ল্যান ও রিমাইন্ডার</span></button>
-          <button type="button" class="jarvis-chip" data-prompt-key="reyaPromptMemo"><i class="fa-solid fa-pen-nib"></i> <span data-i18n="reyaChipMemo">বিজনেস মেমো / ইমেইল</span></button>
-        </div>
-
-        <div id="reya-messages" class="jarvis-messages" aria-live="polite"></div>
-
-        <div id="reya-file-chip" class="reya-file-chip" hidden>
-          <i class="fa-solid fa-paperclip"></i>
-          <span id="reya-file-name"></span>
-          <button type="button" id="reya-file-remove" class="jarvis-copy-btn" aria-label="Remove attachment">✕</button>
-        </div>
-
-        <form id="reya-form" class="jarvis-form">
-          <input id="reya-file-input" type="file" accept="image/*,.pdf,.txt,.md,.csv,.json,.js,.ts,.py,.html,.css" hidden>
-          <button type="button" id="reya-attach-btn" class="btn btn-secondary" title="Attach file"><i class="fa-solid fa-paperclip"></i></button>
-          <input id="reya-input" type="text" maxlength="4000" autocomplete="off" placeholder="Reya-কে জিজ্ঞাসা করুন বা ফাইল/ছবি সংযুক্ত করুন..." data-i18n-placeholder="reyaPlaceholder">
-          <button type="button" id="reya-mic-btn" class="btn btn-secondary" title="Voice input"><i class="fa-solid fa-microphone"></i></button>
-          <button type="submit" id="reya-send-btn" class="btn btn-primary"><i class="fa-solid fa-paper-plane"></i> <span data-i18n="jarvisSend">পাঠান</span></button>
         </form>
       </div>
     </section>
@@ -624,13 +596,37 @@
 
               <div class="admin-feature-toggles">
                 <label class="online-toggle"><input id="admin-enable-cloud" type="checkbox"><span data-i18n="adminToggleCloud">ক্লাউড ফাইল আপলোড চালু</span></label>
-                <label class="online-toggle"><input id="admin-enable-ai" type="checkbox"><span data-i18n="adminToggleAi">Jarvis ও Reya AI চালু</span></label>
+                <label class="online-toggle"><input id="admin-enable-ai" type="checkbox"><span data-i18n="adminToggleAi">Jarvis AI চালু</span></label>
                 <label class="online-toggle"><input id="admin-enable-online" type="checkbox"><span data-i18n="adminToggleOnline">অনলাইন পণ্য তালিকা চালু</span></label>
               </div>
 
               <div class="admin-two-col">
                 <input id="admin-support-phone" type="text" maxlength="40" placeholder="হেল্পলাইন / সাপোর্ট ফোন" data-i18n-placeholder="adminSupportPhone">
                 <input id="admin-support-email" type="email" maxlength="120" placeholder="সাপোর্ট ইমেইল" data-i18n-placeholder="adminSupportEmail">
+              </div>
+
+              <hr>
+              <h4 class="admin-subhead" data-i18n="adminSubSettingsTitle">সাবস্ক্রিপশন ও পেমেন্ট সেটিং (৭ দিন ফ্রি + ৳২০০/সপ্তাহ)</h4>
+              <label class="online-toggle"><input id="admin-sub-enabled" type="checkbox"><span data-i18n="adminSubToggle">৭ দিন ফ্রি ট্রায়াল ও সাপ্তাহিক পেমেন্ট লক চালু</span></label>
+              <div class="admin-two-col">
+                <label class="admin-field-label"><span data-i18n="adminSubTrialDaysLabel">ফ্রি ট্রায়াল (দিন)</span><input id="admin-sub-trial-days" type="number" min="1" max="30" value="7"></label>
+                <label class="admin-field-label"><span data-i18n="adminSubPriceLabel">সাপ্তাহিক ফি (৳)</span><input id="admin-sub-price" type="number" min="1" max="50000" value="200"></label>
+              </div>
+              <div class="admin-two-col">
+                <input id="admin-sub-bkash" type="text" maxlength="20" placeholder="পেমেন্ট গ্রহণের বিকাশ নম্বর (01XXXXXXXXX)" data-i18n-placeholder="adminSubBkashPlaceholder">
+                <select id="admin-sub-bkash-type" class="language-select" aria-label="bKash Type">
+                  <option value="Personal">bKash Personal</option>
+                  <option value="Merchant">bKash Merchant</option>
+                  <option value="Agent">bKash Agent</option>
+                </select>
+              </div>
+              <div class="admin-two-col">
+                <input id="admin-sub-nagad" type="text" maxlength="20" placeholder="পেমেন্ট গ্রহণের নগদ নম্বর (01XXXXXXXXX)" data-i18n-placeholder="adminSubNagadPlaceholder">
+                <select id="admin-sub-nagad-type" class="language-select" aria-label="Nagad Type">
+                  <option value="Personal">Nagad Personal</option>
+                  <option value="Merchant">Nagad Merchant</option>
+                  <option value="Agent">Nagad Agent</option>
+                </select>
               </div>
 
               <button type="submit" class="btn btn-primary" data-i18n="adminSaveSite">সেটিং সেভ করুন</button>
@@ -676,6 +672,20 @@
           <div id="admin-cloud-files" class="responsive-list"></div>
           <h4 class="admin-subhead" data-i18n="adminShareLinks">সক্রিয় শেয়ার লিংক</h4>
           <div id="admin-cloud-shares" class="responsive-list"></div>
+        </div>
+
+        <div id="admin-subscriptions-card" class="card">
+          <h3 data-i18n="adminSubDashboardTitle">সাবস্ক্রিপশন ও বিকাশ/নগদ পেমেন্টসমূহ</h3>
+          <div class="admin-kpi-grid" style="margin-bottom:14px">
+            <div class="admin-biz-row"><span data-i18n="adminSubRevenue">মোট আয়</span><strong id="admin-sub-revenue">৳0</strong></div>
+            <div class="admin-biz-row"><span data-i18n="adminSubPaidUsers">সক্রিয় পেইড</span><strong id="admin-sub-paid">0</strong></div>
+            <div class="admin-biz-row"><span data-i18n="adminSubTrialUsers">ফ্রি ট্রায়াল</span><strong id="admin-sub-trial">0</strong></div>
+            <div class="admin-biz-row"><span data-i18n="adminSubExpiredUsers">মেয়াদ শেষ</span><strong id="admin-sub-expired">0</strong></div>
+          </div>
+          <h4 class="admin-subhead" data-i18n="adminSubPaymentsHeading">সাম্প্রতিক বিকাশ ও নগদ পেমেন্ট</h4>
+          <div id="admin-sub-payments-list" class="responsive-list"></div>
+          <h4 class="admin-subhead" data-i18n="adminSubAccountsHeading">সকল ইউজার সাবস্ক্রিপশন</h4>
+          <div id="admin-sub-accounts-list" class="responsive-list"></div>
         </div>
 
         <div class="card">
@@ -838,6 +848,63 @@
       <button type="button" id="auth-retry-popup-btn" class="btn btn-primary"><i class="fa-brands fa-google"></i> <span data-i18n="retryLogin">আবার লগইন</span></button>
       <button type="button" id="auth-retry-redirect-btn" class="btn btn-secondary" hidden><i class="fa-solid fa-arrow-right-to-bracket"></i> <span data-i18n="redirectLogin">রিডাইরেক্ট লগইন</span></button>
       <button type="button" id="auth-help-close-btn" class="btn btn-secondary" data-i18n="cloudClose">বন্ধ করুন</button>
+    </div>
+  </div>
+</div>
+<div id="app-dialog-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="app-dialog-title">
+  <div class="modal-content app-dialog-content">
+    <h3 id="app-dialog-title">নিশ্চিত করুন</h3>
+    <p id="app-dialog-message" class="hint"></p>
+    <form id="app-dialog-form">
+      <input id="app-dialog-input" type="text" autocomplete="off" hidden>
+      <div class="modal-actions">
+        <button type="button" id="app-dialog-cancel" class="btn btn-secondary" data-i18n="cancel">বাতিল</button>
+        <button type="submit" id="app-dialog-confirm" class="btn btn-primary" data-i18n="confirmAction">নিশ্চিত করুন</button>
+      </div>
+    </form>
+  </div>
+</div>
+<div id="sub-pay-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="sub-modal-title">
+  <div class="modal-content sub-modal-content">
+    <div class="auth-modal-head">
+      <h3 id="sub-modal-title" data-i18n="subModalTitle">সাবস্ক্রিপশন ও পেমেন্ট</h3>
+      <button type="button" id="sub-modal-close" class="jarvis-copy-btn">✕</button>
+    </div>
+    <div class="sub-plan-banner">
+      <strong data-i18n="subPlanHeadline">৭ দিন সম্পূর্ণ ফ্রি ট্রায়াল · তারপর প্রতি সপ্তাহ (৭ দিন) ৳২০০</strong>
+      <p id="sub-modal-status-text" class="hint" style="margin:4px 0 0"></p>
+    </div>
+    <div class="sub-method-tabs" role="tablist">
+      <button type="button" id="sub-method-bkash" class="sell-method-btn is-bkash active" data-sub-method="bkash"><i class="fa-solid fa-paper-plane"></i> <span data-i18n="payBkash">বিকাশ (bKash)</span></button>
+      <button type="button" id="sub-method-nagad" class="sell-method-btn is-nagad" data-sub-method="nagad"><i class="fa-solid fa-mobile-screen"></i> <span data-i18n="payNagad">নগদ (Nagad)</span></button>
+    </div>
+    <div class="sell-wallet-box">
+      <div class="sell-shop-wallet">
+        <span id="sub-receiver-label"></span>
+        <button type="button" id="sub-copy-receiver-btn" class="jarvis-copy-btn" data-i18n="copyNumber" hidden>কপি</button>
+      </div>
+      <span class="hint" style="margin:0" data-i18n="subPayInstruction">উপরের নম্বরে Send Money / Payment করে নিচে আপনার নম্বর ও TrxID দিলে অ্যাপ অটোমেটিক চালু হবে।</span>
+    </div>
+    <form id="sub-pay-form" class="auth-form">
+      <label class="admin-field-label"><span data-i18n="subSelectWeeks">প্যাকেজ মেয়াদ</span>
+        <select id="sub-weeks-select" class="language-select">
+          <option value="1">১ সপ্তাহ (৭ দিন) — ৳২০০</option>
+          <option value="2">২ সপ্তাহ (১৪ দিন) — ৳৪০০</option>
+          <option value="4">৪ সপ্তাহ (২৮ দিন) — ৳৮০০</option>
+        </select>
+      </label>
+      <input id="sub-sender-phone" type="tel" maxlength="15" autocomplete="tel" placeholder="আপনার বিকাশ/নগদ নম্বর (01XXXXXXXXX)" data-i18n-placeholder="subSenderPlaceholder" required>
+      <input id="sub-trx-id" type="text" maxlength="24" autocomplete="off" placeholder="Transaction ID (TrxID যেমন: BKA9X7Y2K1)" data-i18n-placeholder="subTrxPlaceholder" required>
+      <p id="sub-pay-error" class="hint" style="color:#dc5558;margin:0" hidden></p>
+      <button type="submit" id="sub-pay-submit" class="btn btn-primary" data-i18n="subPaySubmitBtn">পেমেন্ট নিশ্চিত ও অটো-চালু করুন</button>
+    </form>
+    <div id="sub-locked-actions" class="sub-locked-actions" hidden>
+      <button type="button" id="sub-switch-account-btn" class="btn btn-secondary" data-i18n="logout">লগআউট</button>
+      <button type="button" id="sub-open-admin-btn" class="btn btn-secondary" data-i18n="adminMenu">অ্যাডমিন প্যানেল</button>
+    </div>
+    <div id="sub-history-wrap" class="sub-history-wrap" hidden>
+      <h4 data-i18n="subHistoryTitle">আমার পেমেন্ট হিস্ট্রি</h4>
+      <div id="sub-history-list" class="sub-history-list"></div>
     </div>
   </div>
 </div>

@@ -325,17 +325,17 @@ body[data-theme="night"] .table-badge { border-color: #3b5948; color: #b3dfc5; b
   th, td { padding-right: 11px; padding-left: 11px; }
 }
 @media (max-width: 760px) {
-  .sidebar { position: relative; flex-basis: 100%; width: 100%; height: auto; padding: 13px 16px; }
+  .sidebar { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 10px 12px; flex-basis: 100%; width: 100%; height: auto; padding: 13px 16px; }
   .app-container { display: block; }
-  .brand { min-height: 40px; margin: 0 0 12px; }
+  .brand { min-height: 40px; margin: 0; min-width: 0; }
   .brand-mark { width: 36px; height: 36px; flex-basis: 36px; border-radius: 11px; }
-  .auth-box { position: absolute; top: 14px; right: 16px; width: auto; min-height: 0; margin: 0; }
+  .auth-box { position: static; width: auto; max-width: 210px; min-height: 0; margin: 0; justify-self: end; }
   .auth-box .btn-google { width: auto; min-height: 36px; padding: 8px 11px; font-size: 11px; }
   .user-chip { padding: 4px; border: 0; background: transparent; }
   .user-avatar { width: 32px; height: 32px; }
   .user-info { display: none; }
   .nav-caption { display: none; }
-  .nav-menu { display: flex; flex-direction: row; gap: 5px; overflow-x: auto; padding-bottom: 2px; scrollbar-width: none; }
+  .nav-menu { grid-column: 1 / -1; display: flex; flex-direction: row; gap: 5px; overflow-x: auto; padding-bottom: 2px; scrollbar-width: none; }
   .nav-menu::-webkit-scrollbar { display: none; }
   .nav-item { min-height: 37px; flex: 0 0 auto; gap: 7px; padding: 8px 10px; font-size: 11px; white-space: nowrap; }
   .nav-item i { width: auto; font-size: 12px; }
@@ -416,9 +416,10 @@ body[data-theme="night"] .table-badge { border-color: #3b5948; color: #b3dfc5; b
 .jarvis-chip:hover { border-color: var(--blue); color: var(--blue); }
 .jarvis-chip i { color: var(--blue); }
 .jarvis-messages { display: flex; flex-direction: column; gap: 12px; min-height: 320px; max-height: 55vh; overflow-y: auto; padding: 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-soft); }
-.jarvis-msg { display: flex; flex-direction: column; gap: 6px; max-width: 85%; padding: 12px 14px; border-radius: 12px; line-height: 1.55; font-size: 13px; white-space: pre-wrap; word-break: break-word; }
+.jarvis-msg { display: flex; flex: 0 0 auto; flex-direction: column; gap: 6px; max-width: 85%; padding: 12px 14px; border-radius: 12px; line-height: 1.55; font-size: 13px; white-space: pre-wrap; word-break: break-word; }
 .jarvis-msg-user { align-self: flex-end; background: var(--blue); color: #fff; border-bottom-right-radius: 4px; }
 .jarvis-msg-bot { align-self: flex-start; background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-bottom-left-radius: 4px; }
+.jarvis-msg-bot.is-error { border-color: rgba(220, 85, 88, .45); background: rgba(220, 85, 88, .08); color: #b91c1c; }
 .jarvis-msg-meta { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 11px; opacity: .78; }
 .jarvis-copy-btn { padding: 2px 7px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: inherit; font-size: 10px; }
 .jarvis-form { display: flex; align-items: center; gap: 8px; }
@@ -431,22 +432,36 @@ body[data-theme="night"] .table-badge { border-color: #3b5948; color: #b3dfc5; b
   .jarvis-form input[type="text"] { flex-basis: 100%; }
 }
 
-/* Reya AI */
-.reya-toggle-active { background: rgba(82,104,232,.14) !important; border-color: var(--blue) !important; color: var(--blue) !important; }
-.reya-memory-panel { display: flex; flex-direction: column; gap: 12px; }
-.reya-memory-head { display: flex; flex-direction: column; gap: 4px; }
-.reya-memory-head h3 { margin: 0; }
-.reya-memory-list { display: flex; flex-wrap: wrap; gap: 8px; }
-.reya-memory-item { display: inline-flex; align-items: center; gap: 8px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface-soft); font-size: 12px; max-width: 100%; }
-.reya-memory-cat { font-weight: 700; color: var(--blue); text-transform: uppercase; font-size: 10px; }
-.reya-file-chip { display: inline-flex; align-items: center; gap: 8px; width: fit-content; max-width: 100%; padding: 6px 10px; border: 1px solid var(--blue); border-radius: 8px; background: rgba(82,104,232,.08); color: var(--ink); font-size: 12px; }
-.reya-sources { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
-.reya-source-link { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface-soft); color: var(--blue); font-size: 11px; text-decoration: none; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.reya-source-link:hover { border-color: var(--blue); }
+.jarvis-toggle-active { background: rgba(82,104,232,.14) !important; border-color: var(--blue) !important; color: var(--blue) !important; }
+.jarvis-live-bar { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-soft); }
+.jarvis-live-pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--ink); font-size: 11px; font-weight: 650; }
+.jarvis-live-pill strong { color: var(--blue); }
+.jarvis-memory-panel { display: flex; flex-direction: column; gap: 12px; }
+.jarvis-memory-head { display: flex; flex-direction: column; gap: 4px; }
+.jarvis-memory-head h3 { margin: 0; }
+.jarvis-memory-list { display: flex; flex-wrap: wrap; gap: 8px; }
+.jarvis-memory-item { display: inline-flex; align-items: center; gap: 8px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface-soft); font-size: 12px; max-width: 100%; }
+.jarvis-memory-cat { font-weight: 700; color: var(--blue); text-transform: uppercase; font-size: 10px; }
+.jarvis-file-chip { display: inline-flex; align-items: center; gap: 8px; width: fit-content; max-width: 100%; padding: 6px 10px; border: 1px solid var(--blue); border-radius: 8px; background: rgba(82,104,232,.08); color: var(--ink); font-size: 12px; }
+.jarvis-sources { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.jarvis-source-link { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface-soft); color: var(--blue); font-size: 11px; text-decoration: none; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.jarvis-source-link:hover { border-color: var(--blue); }
+.jarvis-msg-body { white-space: pre-wrap; word-break: break-word; line-height: 1.6; }
+.jarvis-msg-body p { margin: 0 0 6px; }
+.jarvis-msg-body p:last-child { margin-bottom: 0; }
+.jarvis-msg-body h4 { margin: 8px 0 4px; font-size: 13px; font-weight: 750; color: var(--ink); }
+.jarvis-msg-body h4:first-child { margin-top: 0; }
+.jarvis-msg-body ul { margin: 4px 0 6px; padding-left: 18px; }
+.jarvis-msg-body li { margin-bottom: 3px; }
+.jarvis-msg-body code { padding: 1px 5px; border: 1px solid var(--line); border-radius: 5px; background: var(--surface-soft); font-size: 12px; }
 .agent-actions-box { display: flex; flex-direction: column; gap: 5px; margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--line); }
 .agent-action-row { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); }
 .agent-action-row.is-ok { color: #16a34a; }
 .agent-action-row.is-fail { color: #dc5558; }
+.app-dialog-content { max-width: 420px; }
+.app-dialog-content .hint { margin: 0 0 12px; color: var(--ink); font-size: 13px; }
+#app-dialog-confirm.danger { background: #dc5558; border-color: #dc5558; color: #fff; }
+#app-dialog-confirm.danger:hover { background: #c54448; }
 
 /* Payment Methods (bKash / Nagad / Cash) */
 .payment-summary-strip { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-bottom: 22px; }
@@ -661,3 +676,82 @@ body[data-theme="night"] .table-badge { border-color: #3b5948; color: #b3dfc5; b
   .agent-auto-hisab { grid-template-columns: 1fr; }
   .agent-hisab-form input { width: 115px; }
 }
+
+/* Subscription Pill & 7-Day Trial / Weekly bKash-Nagad Paywall */
+.sub-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 6px 12px;
+  border: 1px solid rgba(219, 141, 36, .4);
+  border-radius: 999px;
+  background: rgba(219, 141, 36, .12);
+  color: #b45309;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.sub-status-pill.is-paid {
+  border-color: rgba(21, 155, 114, .4);
+  background: rgba(21, 155, 114, .12);
+  color: #15803d;
+}
+.sub-status-pill.is-expired {
+  border-color: rgba(220, 85, 88, .55);
+  background: rgba(220, 85, 88, .14);
+  color: #dc2626;
+}
+.sub-modal-content { max-width: 480px; }
+.sub-plan-banner {
+  padding: 12px 14px;
+  margin-bottom: 12px;
+  border: 1px solid rgba(82, 104, 232, .3);
+  border-radius: 12px;
+  background: rgba(82, 104, 232, .08);
+  color: var(--ink);
+  font-size: 13px;
+}
+.sub-method-tabs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.sub-locked-actions {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--line);
+}
+.sub-history-wrap {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.sub-history-wrap h4 { margin: 0 0 8px; font-size: 13px; color: var(--ink); }
+.sub-history-list { display: flex; flex-direction: column; gap: 6px; max-height: 160px; overflow-y: auto; }
+.sub-history-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-soft);
+  font-size: 11px;
+  color: var(--ink);
+}
+.admin-field-label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--muted);
+}
+.admin-field-label input, .admin-field-label select { margin: 0; }
+

@@ -1,4 +1,4 @@
-const CACHE_NAME = "sera-business-hub-v12";
+const CACHE_NAME = "sera-business-hub-v20";
 const APP_SHELL = [
   "./",
   "./index.html",
